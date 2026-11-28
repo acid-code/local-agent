@@ -157,6 +157,8 @@ export interface RunCursor {
   notes?: { anchorId: string; text: string }[];
   /** Tools found with find_tools during this run. Appended to the offered list, never removed. */
   extraTools?: string[];
+  /** Concise Turn-0 hint from the fast router model (tool/skill suggestion). */
+  routerHint?: string;
   /** Retries after llama-server dropped the connection or restarted. */
   transientRetries?: number;
   /** Consecutive identical tool calls (name + arguments) for the loop breaker. */

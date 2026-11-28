@@ -42,6 +42,7 @@ import { formatCitations, searchKnowledge } from './kb.js';
 import { kbSearchTool, loadSkillTool, setFocusTool, toolsFor, type Tool, type ToolContext } from './tools.js';
 import { COMPACT_CODING_TOOLS, CORE_TOOLS, LEAN_MIN_TOOLS, SEED_TOOLS, STABLE_FULL_MENU_MAX, findToolsTool, leanMenuEnabled, rankTools } from './toolsearch.js';
 import { buildNativeToolManifest, enrichToolError, suggestClosestTools, validateAndCoerceToolArgs } from './tool-guidance.js';
+import { routeToolsWithFastModel } from './tool-router.js';
 import { FENCED_EDIT_HINT, extractFencedEdits } from './fenced-edits.js';
 import { listSkills, runSkillScript, skillCatalog } from './skills.js';
 import { getWorkshop, workshopBrief } from './workshops.js';
@@ -448,6 +449,23 @@ export class Engine {
       || (this.llama.isActive() ? this.llama.model() : undefined)
       || models[0]
       || this.store.listModels().find((m) => m.enabled);
+  }
+
+  /** Fast small local model (autoModels.fast, e.g. qwen3.5:4b) for Turn-0 tool routing & JSON argument repair; never uses large llama-server or cloud models. */
+  private routerModel(): ModelRow | undefined {
+    if (this.providerOverride && process.env.LA_ENABLE_ROUTER_IN_TESTS !== '1') return undefined;
+    const isSmallLocal = (m: ModelRow | null | undefined): m is ModelRow => {
+      if (!m || !m.enabled || m.embedding || !m.local || m.sizeClass !== 'small' || m.providerId === 'prov_rehearsal') return false;
+      const prov = this.store.getProvider(m.providerId);
+      return Boolean(prov && prov.enabled && !isLlamaServerProvider(prov) && !isUncensoredProvider(prov) && prov.kind !== 'gemini' && prov.kind !== 'openrouter');
+    };
+    const fastName = (this.store.getSettings().autoModels?.fast || '').trim().toLowerCase();
+    const all = this.store.listModels();
+    if (fastName) {
+      const configured = all.find((m) => m.apiName.toLowerCase() === fastName || m.name.toLowerCase() === fastName);
+      if (isSmallLocal(configured)) return configured;
+    }
+    return all.find(isSmallLocal);
   }
 
   /** Automatically compact a chat in the background on the fast model once context crosses 75%. */
@@ -1097,6 +1115,7 @@ export class Engine {
         model = capable;
       }
     }
+    await this.preRouteTools(current, agent, model);
     let built = await this.buildMessages(current, agent, model);
     if (!this.reserveGemini(model, built.plan.estimatedTokens)) {
       const fallback = this.candidates(settings, run.agentId).find((item) => item.local && item.providerKind !== 'rehearsal');
@@ -1683,9 +1702,10 @@ export class Engine {
         args = validated.args;
       }
       const modelForRepair = run.modelId ? this.store.getModel(run.modelId) : null;
+      const repairModel = this.routerModel() ?? modelForRepair;
       const checked = await checkOrRepair(toolArgumentsSchema(call.name), args, async (error) => {
-        if (!modelForRepair) throw new Error(error);
-        const text = await this.completeText(modelForRepair, `The tool call does not match its contract. ${error}\nOriginal: ${call.arguments}\nReply with one JSON object and nothing else.`);
+        if (!repairModel) throw new Error(error);
+        const text = await this.completeText(repairModel, `The tool call does not match its contract. ${error}\nOriginal: ${call.arguments}\nReply with one JSON object and nothing else.`);
         const start = text.indexOf('{');
         const end = text.lastIndexOf('}');
         if (start < 0 || end < start) throw new Error('Repair did not return JSON.');
@@ -2263,6 +2283,7 @@ export class Engine {
       })(),
     ].join('');
     const compactManifest = compactCoding ? buildNativeToolManifest(menuTools, { compactCoding: true }) : '';
+    const routerNote = run.cursor.routerHint ? `\n\nRouter suggestion: ${run.cursor.routerHint}` : '';
     const searchEnabled = compactCoding ? (run.cursor.extraTools ?? []).includes('web_search') : toolNames.includes('web_search');
     const searchFirstNote = searchEnabled
       ? '\n\nWeb lookup rule: call web_search (SearXNG) first to discover real URLs and facts; never invent URLs. When opening a website, store/shopping page (AliExpress, Amazon, eBay, etc.), product listing, live prices, JS-heavy page, or whenever the user asks to browse/surf/open a site, prefer browse (live browser) instead of web_fetch. Reserve web_fetch for lightweight static articles, manuals, or docs. If web_fetch returns nav chrome, missing prices, empty text, or a block/403, switch immediately to browse — do not keep calling web_fetch.'
@@ -2279,7 +2300,7 @@ export class Engine {
     // memory/date notes at the tail so prefix hits stay high across days and memory edits.
     const system = cacheFriendly
       ? `${agent.systemPrompt}${teamNote}${searchFirstNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${languageNote}${rulesNote}${sharedRepoNote}${memoryNote}${dateNote}`
-      : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${compactManifest}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
+      : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${compactManifest}${routerNote}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
     const preambleGuess = `${system}\n${notes.map((note) => note.content).join('\n')}`;
     if (model.providerId === 'prov_gemini' && estimateTokens(preambleGuess, 'gemini') > budget * 0.75) {
       const key = process.env.GEMINI_API_KEY;
@@ -2299,7 +2320,7 @@ export class Engine {
       if (frozen) {
         turnContext = frozen.turnContext;
       } else {
-        const parts = [chatWorkspaces.trim(), compactManifest.trim(), ...optionalParts.map((part) => part.text.trim())];
+        const parts = [chatWorkspaces.trim(), compactManifest.trim(), routerNote.trim(), ...optionalParts.map((part) => part.text.trim())];
         const cap = (run.cursor.budgetOverride || budget) * 0.4;
         while (parts.length > 1 && estimateTokens(parts.join('\n\n'), tok) > cap) parts.pop();
         turnContext = parts.filter(Boolean).join('\n\n');
@@ -2830,6 +2851,82 @@ export class Engine {
     });
     if (all) return [...base, finder, ...discoverable];
     return [...base, finder, ...extras];
+  }
+
+  /** Use the local fast router model (qwen3.5:4b) once on Turn 0 to pre-select discoverable tools/skills for this run. */
+  private async preRouteTools(run: RunRow, agent: Agent, model: ModelRow): Promise<void> {
+    if (run.cursor.extraTools !== undefined || run.cursor.helperId || run.cursor.toolSubset) return;
+    const router = this.routerModel();
+    if (!router) return;
+    const session = this.store.getSession(run.sessionId);
+    const settings = this.store.getSettings();
+    const cacheFriendly = this.cacheFriendly(model);
+    const compactCoding = this.isCompactCoding(agent, session?.mode, run, model, settings);
+    const { tools: allowed, servers } = this.allowedTools(agent, session?.mode, run.cursor.stage, undefined, false, cacheFriendly);
+    const contract = contractForAgent(agent.name);
+    const permitted = allowed.filter((tool) => contractAllows(contract, tool.name, servers));
+    if (!leanMenuEnabled() || permitted.length <= LEAN_MIN_TOOLS || (cacheFriendly && !compactCoding && permitted.length <= STABLE_FULL_MENU_MAX)) return;
+
+    const core = compactCoding
+      ? new Set<string>(COMPACT_CODING_TOOLS)
+      : new Set<string>([...agent.toolAllowlist, ...CORE_TOOLS]);
+    if (run.cursor.stage === 'plan' || (cacheFriendly && !run.cursor.toolSubset)) {
+      const planNames = compactCoding ? ['plan', 'enter_plan_mode', 'exit_plan_mode'] : ['plan', 'recall', 'consult_agent', 'enter_plan_mode', 'exit_plan_mode'];
+      for (const name of planNames) core.add(name);
+    }
+    if (!compactCoding && core.has('make_slides')) core.add('slide_draft');
+    if (run.cursor.stage === 'implement' || session?.mode === 'code' || cacheFriendly) {
+      for (const tool of CODING_TOOLS) {
+        if (!compactCoding || COMPACT_CODING_TOOLS.includes(tool.name)) core.add(tool.name);
+      }
+    }
+    if (permitted.some((tool) => tool.name === 'plan' && core.has('plan')) && !agent.toolAllowlist.includes('tasks')) core.delete('tasks');
+    const baseNames = new Set(permitted.filter((tool) => core.has(tool.name)).map((tool) => tool.name));
+    const discoverable = permitted.filter((tool) => !baseNames.has(tool.name)).sort((a, b) => a.name.localeCompare(b.name));
+    if (!discoverable.length) return;
+    if (cacheFriendly) {
+      const prev = this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.agentId === agent.id && r.cursor.extraTools !== undefined);
+      if (prev?.cursor.extraTools) return;
+    }
+
+    const msgs = this.store.listMessages(run.sessionId);
+    const user = run.cursor.userMessageId ? msgs.find((m) => m.id === run.cursor.userMessageId) : undefined;
+    const prevUser = [...msgs].reverse().find((m) => m.role === 'user' && m.id !== user?.id && m.content.trim());
+    const request = [
+      user?.content?.slice(0, 1200) || '',
+      session?.title && session.title !== 'New chat' ? session.title : '',
+      prevUser?.content?.slice(0, 400) || '',
+    ].filter(Boolean).join('\n');
+    if (!request.trim()) return;
+
+    const workspaces = chatWorkspacePaths(this.store, run.sessionId, session?.ownerId || OWNER_ID).map((w) => w.label);
+    const skills = permitted.some((t) => t.name === 'load_skill')
+      ? listSkills(this.store, agent.id).filter((s) => s.enabled)
+      : [];
+
+    const pick = await routeToolsWithFastModel({
+      provider: this.provider(router),
+      modelApiName: router.apiName,
+      request,
+      workspaces,
+      discoverable,
+      skills,
+    });
+    const keywordSeeds = rankTools(discoverable, request.slice(0, 2000), servers)
+      .filter((row) => row.score >= 3)
+      .map((row) => row.tool.name);
+    const merged = [...new Set([...(pick?.tools ?? []), ...keywordSeeds])].slice(0, SEED_TOOLS);
+    const skillText = pick?.skills.length ? `Relevant skills: ${pick.skills.map((s) => `load_skill("${s}")`).join(', ')}.` : '';
+    const routerHint = [pick?.hint || '', skillText].filter(Boolean).join(' ').trim() || undefined;
+
+    run.cursor.extraTools = merged;
+    if (routerHint) run.cursor.routerHint = routerHint;
+    const stored = this.store.getRun(run.id);
+    if (stored) {
+      this.store.updateRun(run.id, {
+        cursor: { ...stored.cursor, extraTools: merged, ...(routerHint ? { routerHint } : {}) },
+      });
+    }
   }
 
   /** First step of a run: pre-load the few tools the request obviously needs, so it skips a find_tools round trip. */

@@ -80,7 +80,7 @@ export function findClosestBlock(before: string, search: string): { startLine: n
 }
 
 export function applySearchReplace(before: string, search: string, replace: string): string {
-  if (!search) throw new Error('The search text is empty.');
+  if (!search) throw new Error('The search text is empty, and this file already exists. Pass a non-empty exact search block to replace, or call write_file with overwrite=true for a full rewrite.');
   const at = before.indexOf(search);
   if (at < 0) {
     const closest = findClosestBlock(before, search);

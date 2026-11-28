@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DockerCtl } from './docker.js';
 import { GiB, type Lease, type MemoryBudget } from './memory.js';
+import { rewriteSandboxCommand } from './tool-guidance.js';
 
 /**
  * One long-lived shared shell computer, `la-workbench`: installs and caches persist, network is on, and every persona's
@@ -83,14 +84,21 @@ export class Workbench {
     private readonly workspacesDir: string,
     private readonly memory: () => MemoryBudget | null,
     private readonly hostPath: (p: string) => string = (p) => p,
+    private readonly reposDir?: string,
   ) {}
 
-  /** Container path for a host cwd inside workspacesDir, or null when outside (never mounts host paths outside workspaces). */
+  /** Container path for a host cwd inside workspacesDir (/workspaces) or reposDir (/repos), or null when outside. */
   containerPath(cwd: string): string | null {
     const full = path.resolve(cwd);
     const root = path.resolve(this.workspacesDir);
     if (full === root || full.startsWith(`${root}${path.sep}`)) {
       return path.posix.join('/workspaces', path.relative(root, full).split(path.sep).join('/'));
+    }
+    if (this.reposDir) {
+      const reposRoot = path.resolve(this.reposDir);
+      if (full === reposRoot || full.startsWith(`${reposRoot}${path.sep}`)) {
+        return path.posix.join('/repos', path.relative(reposRoot, full).split(path.sep).join('/'));
+      }
     }
     return null;
   }
@@ -102,7 +110,8 @@ export class Workbench {
     this.lastUsed = Date.now();
     this.activeCommands += 1;
     try {
-      return await this.docker.exec(WORKBENCH_NAME, ['bash', '-lc', wrapCommand(command)], inside, timeoutMs);
+      const safeCmd = rewriteSandboxCommand(command, cwd, inside);
+      return await this.docker.exec(WORKBENCH_NAME, ['bash', '-lc', wrapCommand(safeCmd)], inside, timeoutMs);
     } finally {
       this.activeCommands = Math.max(0, this.activeCommands - 1);
       this.lastUsed = Date.now();
@@ -136,6 +145,10 @@ export class Workbench {
       if (!(await this.docker.hasImage(IMAGE()))) await this.docker.pull(IMAGE());
       fs.mkdirSync(this.workspacesDir, { recursive: true });
       const binds = [`${this.hostPath(this.workspacesDir)}:/workspaces`, ...WORKBENCH_CACHE_VOLUMES];
+      if (this.reposDir) {
+        fs.mkdirSync(this.reposDir, { recursive: true });
+        binds.splice(1, 0, `${this.hostPath(this.reposDir)}:/repos`);
+      }
       await this.docker.startDetached({
         name: WORKBENCH_NAME,
         Image: IMAGE(),

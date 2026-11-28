@@ -79,7 +79,7 @@ const toolSchemas: Record<string, z.ZodTypeAny> = {
   consult_agent: z.object({ agent: z.string().min(1).describe('Teammate persona name.'), question: z.string().min(1) }),
   apply_patch: z.object({
     path: z.string().optional().describe('File to edit (single edit).'),
-    search: z.string().optional().describe('Exact text to find. Empty creates the file.'),
+    search: z.string().optional().describe('Exact non-empty text to find in an existing file. Leave empty ONLY when creating a brand-new file that does not exist yet; to replace an existing file completely, call write_file with overwrite=true.'),
     replace: z.string().optional().describe('Replacement text.'),
     edits: z.array(z.object({ path: z.string(), search: z.string(), replace: z.string() })).optional().describe('Several edits applied as one batch.'),
     why: z.string().optional().describe('Optional 3-8 word intent shown in the step log.'),

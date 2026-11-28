@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
+import { applySearchReplace } from '../src/coding.js';
 import { allContracts } from '../src/contracts.js';
 import { contractAllows } from '../src/engine.js';
+import type { ModelProvider } from '../src/providers.js';
 import {
   buildNativeToolManifest,
   enrichToolError,
@@ -12,7 +14,9 @@ import {
   suggestClosestTools,
   validateAndCoerceToolArgs,
 } from '../src/tool-guidance.js';
+import { parseRouterJson, routeToolsWithFastModel } from '../src/tool-router.js';
 import type { Tool } from '../src/tools.js';
+import { Workbench } from '../src/workbench.js';
 import { projectPath } from '../src/workshops.js';
 
 const dirs: string[] = [];
@@ -158,5 +162,67 @@ describe('tool invocation & awareness hardening', () => {
 
     const npxErr = enrichToolError(makeTool('shell', 'Run command', { command: { type: 'string' } }, ['command']), 'npm error code EAI_AGAIN registry.npmjs.org');
     expect(npxErr).toContain('[shell sandbox]');
+  });
+
+  it('parses & validates fast router JSON, runs routeToolsWithFastModel safely, maps /repos in Workbench, and clarifies empty search', async () => {
+    const allowedTools = new Set(['repo_memory', 'repo_search', 'make_slides']);
+    const allowedSkills = new Set(['repo-onboarding', 'hebrew-slides']);
+
+    expect(parseRouterJson(
+      '```json\n{"tools":["repo_memory","fake_tool","repo_memory"],"skills":["repo-onboarding","missing-skill"],"hint":"Call repo_memory directly."}\n```',
+      allowedTools,
+      allowedSkills,
+    )).toEqual({
+      tools: ['repo_memory'],
+      skills: ['repo-onboarding'],
+      hint: 'Call repo_memory directly.',
+    });
+    expect(parseRouterJson('not json at all', allowedTools, allowedSkills)).toEqual({ tools: [], skills: [], hint: '' });
+
+    const okProvider: ModelProvider = {
+      async *complete() {
+        yield { type: 'token', text: '{"tools":["repo_memory"],"skills":["repo-onboarding"],"hint":"Call repo_memory directly."}' };
+        yield { type: 'done', finishReason: 'stop', usage: { inputTokens: 10, outputTokens: 10 } };
+      },
+    };
+    const picked = await routeToolsWithFastModel({
+      provider: okProvider,
+      modelApiName: 'qwen3.5:4b',
+      request: 'please re-index this repository',
+      workspaces: ['local-agent'],
+      discoverable: [makeTool('repo_memory', 'Index repo', { action: { type: 'string' }, repo: { type: 'string' } }, ['action', 'repo'])],
+      skills: [{ slug: 'repo-onboarding', name: 'Repo Onboarding', description: 'Index and map repo architecture' }],
+    });
+    expect(picked).toEqual({
+      tools: ['repo_memory'],
+      skills: ['repo-onboarding'],
+      hint: 'Call repo_memory directly.',
+    });
+
+    const failingProvider: ModelProvider = {
+      async *complete() {
+        throw new Error('Ollama unreachable');
+        yield { type: 'done', finishReason: 'stop', usage: { inputTokens: 0, outputTokens: 0 } };
+      },
+    };
+    const fallback = await routeToolsWithFastModel({
+      provider: failingProvider,
+      modelApiName: 'qwen3.5:4b',
+      request: 'index repo',
+      workspaces: [],
+      discoverable: [makeTool('repo_memory', 'Index repo', {}, [])],
+      skills: [],
+    });
+    expect(fallback).toBeNull();
+
+    const wb = new Workbench(null as never, '/data/workspaces', () => null, (p) => p, '/data/repos');
+    expect(wb.containerPath('/data/workspaces/agent1/foo')).toBe('/workspaces/agent1/foo');
+    expect(wb.containerPath('/data/repos/local-agent')).toBe('/repos/local-agent');
+    expect(wb.containerPath('/etc/passwd')).toBeNull();
+
+    expect(rewriteSandboxCommand('cd /data/repos/local-agent && grep foo /data/repos/local-agent/README.md', '/data/repos/local-agent', '/repos/local-agent'))
+      .toBe('cd /repos/local-agent && grep foo /repos/local-agent/README.md');
+
+    expect(() => applySearchReplace('existing content\n', '', 'new content\n')).toThrow(/write_file with overwrite=true/);
   });
 });

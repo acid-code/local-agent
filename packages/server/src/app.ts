@@ -85,7 +85,7 @@ export async function buildApp(options: {
   engine.memory = memoryProbe ? new MemoryBudget(memoryProbe, () => budgetConfig(store.getSettings()), path.join(config.dataDir, 'memory-calibration.json')) : null;
   const workbench = options.workbench !== undefined
     ? options.workbench
-    : new Workbench(docker, path.join(config.dataDir, 'workspaces'), () => engine.memory, toHostBindPath);
+    : new Workbench(docker, path.join(config.dataDir, 'workspaces'), () => engine.memory, toHostBindPath, path.join(config.dataDir, 'repos'));
   engine.workbench = workbench;
   const vpn = new VpnManager(docker, vault);
   engine.vpn = vpn;

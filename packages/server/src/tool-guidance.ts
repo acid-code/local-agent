@@ -221,7 +221,7 @@ export function enrichToolError(tool: Tool | undefined, message: string): string
     hints.push(`\nExpected signature:\n${compactSchema(tool)}`);
   }
   if (tool?.name === 'shell' && /\/data\/repos\/[^\s:]+.*No such file/i.test(message)) {
-    hints.push('\n[shell path] In shell, the selected project (cwd="<label>") is ALREADY mounted as your current directory (/work). Run commands directly from "." without "cd /data/repos/...".');
+    hints.push('\n[shell path] In shell, the selected project (cwd="<label>") is ALREADY mounted as your current working directory. Run commands directly from "." without "cd /data/repos/...".');
   }
   if (tool?.name === 'shell' && /EAI_AGAIN|registry\.npmjs\.org|tsx:\s*not found/i.test(message)) {
     hints.push('\n[shell sandbox] This shell sandbox has no internet for npx downloads and may not have global dev tools. Prefer native built-in tools (or locally installed binaries) instead of npx.');
@@ -229,10 +229,10 @@ export function enrichToolError(tool: Tool | undefined, message: string): string
   return hints.join('');
 }
 
-export function rewriteSandboxCommand(command: string, cwd: string): string {
+export function rewriteSandboxCommand(command: string, cwd: string, targetPath = '/work'): string {
   const resolved = path.resolve(cwd);
-  if (!resolved || resolved === '/work' || !path.isAbsolute(resolved)) return command;
+  if (!resolved || resolved === targetPath || !path.isAbsolute(resolved)) return command;
   const escaped = resolved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp(`(^|[\\s'"=:(;<&|])${escaped}(?=$|[\\/\\s'"&|;)])`, 'g');
-  return command.replace(re, '$1/work');
+  return command.replace(re, `$1${targetPath}`);
 }

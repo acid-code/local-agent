@@ -285,7 +285,7 @@ async function writeWorkspaceTarget(args: Record<string, unknown>, ctx: ToolCont
   if (!append && before != null && args.overwrite !== true) {
     const existingLines = before.split('\n').length;
     if (existingLines > 100) {
-      throw new Error(`File ${target} already has ${existingLines} lines. Use apply_patch for targeted edits instead of replacing the whole file (or pass overwrite: true if a full rewrite is intended).`);
+      throw new Error(`File ${target} already has ${existingLines} lines. Use apply_patch with a non-empty exact search block for targeted edits, or call write_file({ path: "${target}", content: "...", overwrite: true }) if a full rewrite is intended.`);
     }
   }
   const content = String(args.content ?? '');
@@ -790,7 +790,7 @@ export function toHostBindPath(containerPath: string): string {
 /** Pick a locally cached dev image matching the project so shell commands have node/python/git. */
 async function pickShellImage(cwd: string, docker: DockerCtl): Promise<string> {
   const has = async (file: string) => fs.access(path.join(cwd, file)).then(() => true).catch(() => false);
-  const candidates: string[] = [];
+  const candidates: string[] = [process.env.LA_WORKBENCH_IMAGE || 'la-workbench:latest'];
   if (await has('package.json')) candidates.push('node:22-bookworm-slim', 'node:22-alpine');
   if (await has('pyproject.toml') || await has('requirements.txt')) candidates.push('python:3.11-slim');
   candidates.push('alpine:3.20');
