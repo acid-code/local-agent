@@ -235,6 +235,59 @@ describe('append-only prompt for cache-friendly models', () => {
     expect(built.provider.tools[0]).toContain('make_slides');
     await built.app.close();
   });
+
+  it('keeps prompt prefix (system, workspace context, historyFloorId, and raw tool outputs) byte-identical across consecutive runs past 60 messages', async () => {
+    const built = await setup();
+    // Give the model a larger test budget so 66 older messages + a 2600-char tool result fit cleanly without eviction.
+    built.store.db.prepare('UPDATE models SET context_window = 65536, practical_budget = 32768 WHERE id = ?').run('model_rehearsal');
+    // Seed an enabled skill so turnContext is populated.
+    const { saveSkill } = await import('../src/skills.js');
+    await saveSkill(
+      built.store,
+      path.resolve(built.store.getAgent(built.agent.id)!.workspacePath, '../..'),
+      '---\nname: Cache Test Skill\ndescription: Skill used to populate turnContext.\n---\nFollow step 1.',
+      'cache-test-skill',
+    );
+    // Insert 66 prior messages (> maxOlder = 60).
+    for (let i = 0; i < 33; i += 1) {
+      built.store.insertMessage({ sessionId: built.session.id, role: 'user', content: `old question ${i}`, toolCallId: null, toolName: null, toolCalls: null, agentId: built.agent.id, runId: null, imageUrl: null, routingNote: null });
+      built.store.insertMessage({ sessionId: built.session.id, role: 'assistant', content: `old answer ${i}`, toolCallId: null, toolName: null, toolCalls: null, agentId: built.agent.id, runId: null, imageUrl: null, routingNote: null });
+    }
+    const longFile = Array.from({ length: 80 }, (_, idx) => `line ${idx + 1}: some deterministic source text padding to exceed 1800 chars`).join('\n');
+    fs.writeFileSync(path.join(built.store.getAgent(built.agent.id)!.workspacePath, 'big.txt'), longFile);
+
+    const read = (id: string, file: string): ToolCall => ({ id, name: 'read_file', arguments: JSON.stringify({ path: file }) });
+    built.provider.steps = [
+      { thinking: 'Reading big file.', toolCalls: [read('c1', 'big.txt')] },
+      { text: 'Here is what big.txt contains.' },
+      { text: 'Follow-up answer using the exact cached prefix.' },
+    ];
+
+    const r1 = await built.engine.startTurn({ sessionId: built.session.id, agentId: built.agent.id, content: 'Inspect big.txt first' });
+    await waitFor(() => ['completed', 'failed'].includes(built.store.getRun(r1.id)?.status ?? ''));
+    expect(built.store.getRun(r1.id)!.status).toBe('completed');
+
+    const r2 = await built.engine.startTurn({ sessionId: built.session.id, agentId: built.agent.id, content: 'Can you summarize it faster?' });
+    await waitFor(() => ['completed', 'failed'].includes(built.store.getRun(r2.id)?.status ?? ''));
+    expect(built.store.getRun(r2.id)!.status).toBe('completed');
+
+    expect(built.store.getRun(r2.id)!.cursor.historyFloorId).toBe(built.store.getRun(r1.id)!.cursor.historyFloorId);
+    // calls[1] is Turn 1 of Run 1; calls[2] is Turn 0 of Run 2.
+    const r1Last = built.provider.calls[1]!;
+    const r2First = built.provider.calls[2]!;
+    expect(r2First[0]).toEqual(r1Last[0]);
+    expect(r2First[0]!.content).toContain('<workspace_context>');
+    // Compare all messages of Run 1 up through the tool response byte-for-byte (user1 didn't shift <turn_context> and >1800-char tool output wasn't re-digested).
+    for (let i = 0; i < r1Last.length; i += 1) {
+      expect(r2First[i]!.role).toBe(r1Last[i]!.role);
+      expect(r2First[i]!.content).toBe(r1Last[i]!.content);
+      expect(r2First[i]!.toolCalls).toEqual(r1Last[i]!.toolCalls);
+    }
+    const toolMsg = r2First.find((m) => m.role === 'tool')!;
+    expect(toolMsg.content).not.toContain('digest:');
+    expect(toolMsg.content).toContain('line 80:');
+    await built.app.close();
+  });
 });
 
 describe('cache stats in the trace and monitor', () => {

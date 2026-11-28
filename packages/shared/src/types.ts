@@ -152,7 +152,7 @@ export interface RunCursor {
   digestIds?: string[];
   historyFloorId?: string;
   /** System prompt and per-run context frozen at the first model step, so the prompt prefix stays byte-identical. */
-  frozen?: { modelId: string; system: string; turnContext: string };
+  frozen?: { modelId: string; system: string; turnContext: string; wsSig?: string; summaryCount?: number };
   /** Notes for the model (recovery, steering, nudges), each pinned after the message that was last when it was added. */
   notes?: { anchorId: string; text: string }[];
   /** Tools found with find_tools during this run. Appended to the offered list, never removed. */

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
-import { applySearchReplace } from '../src/coding.js';
+import { applySearchReplace, RollbackConflict, revertBatch, revertBatchFile } from '../src/coding.js';
 import { allContracts } from '../src/contracts.js';
 import { contractAllows } from '../src/engine.js';
 import type { ModelProvider } from '../src/providers.js';
@@ -224,5 +224,43 @@ describe('tool invocation & awareness hardening', () => {
       .toBe('cd /repos/local-agent && grep foo /repos/local-agent/README.md');
 
     expect(() => applySearchReplace('existing content\n', '', 'new content\n')).toThrow(/write_file with overwrite=true/);
+  });
+
+  it('treats undo/rollback as idempotent when file is already in before-state, while preserving conflict checks', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-undo-'));
+    dirs.push(dir);
+    const built = await buildApp({ dataDir: dir, startScheduler: false, serveWeb: false });
+    try {
+      await built.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'asaf', password: ['fixture', 'only', '10'].join('-') } });
+      const agent = built.store.listAgents()[0]!;
+      const session = built.store.createSession({ agentId: agent.id, ownerId: agent.ownerId });
+
+      // 1) Batch creates newFile with before: null, after: 'abc'; later user/agent deletes newFile via rm -> undo succeeds!
+      const deletedPath = path.join(dir, 'deleted.py');
+      built.store.db.prepare('INSERT INTO edit_batches (id, session_id, run_id, label, files, diff, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+        'edit_deleted', session.id, null, 'deleted.py',
+        JSON.stringify([{ path: deletedPath, before: null, after: 'abc\n' }]), '', new Date().toISOString(),
+      );
+      await revertBatch(built.store, 'edit_deleted');
+      const row1 = built.store.db.prepare('SELECT reverted_at FROM edit_batches WHERE id = ?').get('edit_deleted') as { reverted_at: string | null };
+      expect(row1.reverted_at).toBeTruthy();
+
+      // 2) Single-file undo also succeeds if file already equals `before`, while true conflict still throws RollbackConflict.
+      const cleanPath = path.join(dir, 'clean.py');
+      fs.writeFileSync(cleanPath, 'orig\n');
+      const modifiedPath = path.join(dir, 'conflict.py');
+      fs.writeFileSync(modifiedPath, 'later-user-edit\n');
+      built.store.db.prepare('INSERT INTO edit_batches (id, session_id, run_id, label, files, diff, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+        'edit_two', session.id, null, 'two files',
+        JSON.stringify([
+          { path: cleanPath, before: 'orig\n', after: 'agent\n' },
+          { path: modifiedPath, before: 'orig\n', after: 'agent\n' },
+        ]), '', new Date().toISOString(),
+      );
+      await revertBatchFile(built.store, 'edit_two', cleanPath);
+      await expect(revertBatchFile(built.store, 'edit_two', modifiedPath)).rejects.toBeInstanceOf(RollbackConflict);
+    } finally {
+      await built.app.close();
+    }
   });
 });

@@ -2315,10 +2315,25 @@ export class Engine {
       : 0;
     const optionalParts = [{ label: 'knowledge base passages', text: kbNote }, { label: 'workshop brief', text: workshopNote }, { label: 'skills catalog', text: skillNote }].filter((part) => part.text.trim());
     const frozen = cacheFriendly && run.cursor.frozen?.modelId === model.id ? run.cursor.frozen : undefined;
+    const wsSig = session
+      ? chatWorkspacePaths(this.store, run.sessionId, session.ownerId || OWNER_ID).map((w) => w.label).sort().join(',')
+      : '';
+    const prevRun = cacheFriendly && !frozen
+      ? this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.agentId === agent.id && r.cursor.frozen?.modelId === model.id)
+      : undefined;
+    const canReuseSessionPrefix = Boolean(
+      prevRun?.cursor.frozen
+      && prevRun.cursor.frozen.wsSig === wsSig
+      && prevRun.cursor.frozen.summaryCount === summaries.length
+      && prevRun.cursor.agentUpdatedAt === agent.updatedAt
+      && prevRun.cursor.configVersion === settings.version,
+    );
     let turnContext = '';
     if (cacheFriendly) {
       if (frozen) {
         turnContext = frozen.turnContext;
+      } else if (canReuseSessionPrefix && prevRun?.cursor.frozen) {
+        turnContext = prevRun.cursor.frozen.turnContext;
       } else {
         const parts = [chatWorkspaces.trim(), compactManifest.trim(), routerNote.trim(), ...optionalParts.map((part) => part.text.trim())];
         const cap = (run.cursor.budgetOverride || budget) * 0.4;
@@ -2326,6 +2341,13 @@ export class Engine {
         turnContext = parts.filter(Boolean).join('\n\n');
       }
     }
+    const effectiveHistoryFloorId = run.cursor.historyFloorId !== undefined
+      ? run.cursor.historyFloorId
+      : (canReuseSessionPrefix && prevRun?.cursor.historyFloorId !== undefined
+          && (prevRun.cursor.historyFloorId === '' || messages.some((m) => m.id === prevRun.cursor.historyFloorId))
+        ? prevRun.cursor.historyFloorId
+        : undefined);
+    const effectiveDigestIds = run.cursor.digestIds ?? (canReuseSessionPrefix ? prevRun?.cursor.digestIds : undefined);
     // Pin new notes once (split on blank lines so a growing recovery note does not repeat its earlier paragraphs).
     // For cache-friendly models, deliver mid-run steering via a pinned <note> at the tail instead of a new user turn
     // (a mid-run user turn strips <think> from earlier steps in Qwen's Jinja template and shifts the KV prefix).
@@ -2351,8 +2373,8 @@ export class Engine {
       system, optional: cacheFriendly ? [] : optionalParts,
       pinned: notes.filter((note) => note.pinned).map((note) => note.content),
       summaries, retrieved, tokenizer: tok,
-      messages: this.uncoveredMessages(messages.filter((message) => !isMidRunSteering(message)), summaries, run.cursor.historyFloorId).map((message) => ({ id: message.id, role: message.role as 'user', content: message.content })),
-      run: { messageIds: runMessageIds, digestIds: run.cursor.digestIds, historyFloorId: run.cursor.historyFloorId },
+      messages: this.uncoveredMessages(messages.filter((message) => !isMidRunSteering(message)), summaries, effectiveHistoryFloorId).map((message) => ({ id: message.id, role: message.role as 'user', content: message.content })),
+      run: { messageIds: runMessageIds, digestIds: effectiveDigestIds, historyFloorId: effectiveHistoryFloorId, preserveOlderToolOutput: cacheFriendly },
       breakdownHints: {
         systemPrompt: estimateTokens(`${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${searchFirstNote}${languageNote}${stageNote}${roleNote}${recoveryNote}`, tok),
         personaAndTools: estimateTokens(`${agent.systemPrompt}${teamNote}${skillNote}`, tok) + toolSchemaTokens,
@@ -2361,12 +2383,13 @@ export class Engine {
       },
     });
     if (frozen) plan.preamble = frozen.system;
+    else if (canReuseSessionPrefix && prevRun?.cursor.frozen) plan.preamble = prevRun.cursor.frozen.system;
     const digestsBefore = run.cursor.digestIds?.length ?? 0;
     // Keep the run's context decisions on the run, so every later step renders the same prefix.
     const patch: Partial<RunCursor> = {
       digestIds: plan.digestIds,
       historyFloorId: plan.historyFloorId,
-      ...(cacheFriendly ? { notes: pinnedNotes, frozen: frozen ?? { modelId: model.id, system: plan.preamble, turnContext } } : {}),
+      ...(cacheFriendly ? { notes: pinnedNotes, frozen: frozen ?? { modelId: model.id, system: plan.preamble, turnContext, wsSig, summaryCount: summaries.length } } : {}),
     };
     Object.assign(run.cursor, patch);
     const stored = this.store.getRun(run.id);
@@ -2426,10 +2449,9 @@ export class Engine {
       chatIds.push(message.id);
     }
     if (turnContext) {
-      const userIndex = user ? chatIds.indexOf(user.id) : -1;
-      const target = userIndex > 0 ? userIndex : chat.map((message) => message.role).lastIndexOf('user');
-      if (target > 0) {
-        chat[target] = { ...chat[target]!, content: `<turn_context>\n${turnContext}\n</turn_context>\n\n${chat[target]!.content}` };
+      if (cacheFriendly) {
+        // Keep workspace/skill/router context anchored at chat[0] so the next user message doesn't move it and bust the KV prefix.
+        chat[0] = { ...chat[0]!, content: `${chat[0]!.content}\n\n<workspace_context>\n${turnContext}\n</workspace_context>` };
       } else {
         chat[0] = { ...chat[0]!, content: `${chat[0]!.content}\n\n${turnContext}` };
       }

@@ -183,7 +183,8 @@ export async function revertBatches(store: Store, batchIds: string[]) {
   for (const row of rows) {
     for (const file of row.files) {
       if (!current.has(file.path)) current.set(file.path, await readOrNull(file.path));
-      if (file.after !== undefined && current.get(file.path) !== file.after) conflicts.add(file.path);
+      const onDisk = current.get(file.path);
+      if (file.after !== undefined && onDisk !== file.after && onDisk !== file.before) conflicts.add(file.path);
       current.set(file.path, file.before);
     }
   }
@@ -209,7 +210,8 @@ export async function revertBatchFile(store: Store, batchId: string, filePath: s
   const match = files.find((file) => file.path === filePath || file.path.endsWith(filePath) || filePath.endsWith(file.path));
   if (!match) throw new Error(`That file is not in this edit batch: ${filePath}`);
   if (reverted.includes(match.path)) throw new Error('That file was already reverted.');
-  if (match.after !== undefined && await readOrNull(match.path) !== match.after) {
+  const onDisk = await readOrNull(match.path);
+  if (match.after !== undefined && onDisk !== match.after && onDisk !== match.before) {
     throw new RollbackConflict([match.path]);
   }
   if (match.before == null) await fs.rm(match.path, { force: true });

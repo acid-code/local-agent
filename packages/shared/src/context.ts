@@ -49,6 +49,8 @@ export interface PlanInput {
     digestIds?: string[];
     /** Oldest pre-run message kept in this run (fixed after the first step). '' = none; undefined = first step. */
     historyFloorId?: string;
+    /** Keep prior-run tool outputs in their raw form (unless already digested) so cross-run KV prefixes stay identical. */
+    preserveOlderToolOutput?: boolean;
   };
   /** Optional token breakdown hints from the caller for the Cursor-style context indicator. */
   breakdownHints?: {
@@ -386,15 +388,31 @@ function planRunAware(
     notes.push('This run is larger than the budget; the middle of its largest message was cut.');
   }
 
-  // 2. Earlier history: from the fixed floor (or newest-first by tokens on the first step), older tool results as digests.
+  // 2. Earlier history: from the fixed floor (or newest-first by tokens on the first step).
   let room = ctx.room - runCost;
   const maxOlder = input.strategy === 'pinned' ? 4 : 60;
-  const olderRendered = before.map((message) => (message.role === 'tool' ? { ...message, content: digestToolOutput(message.content, message.id) } : render(message)));
+  const olderRendered = run.preserveOlderToolOutput
+    ? before.map((message) => (message.role === 'tool' && digests.has(message.id) ? { ...message, content: digestToolOutput(message.content, message.id) } : render(message)))
+    : before.map((message) => (message.role === 'tool' ? { ...message, content: digestToolOutput(message.content, message.id) } : render(message)));
   let start = before.length;
   const floorIndex = run.historyFloorId ? before.findIndex((message) => message.id === run.historyFloorId) : -1;
   if (floorIndex >= 0) {
     start = floorIndex;
     let olderCost = olderRendered.slice(start).reduce((sum, message) => sum + cost(message), 0);
+    if (run.preserveOlderToolOutput && olderCost > room) {
+      for (let i = start; i < before.length && olderCost > room; i += 1) {
+        const msg = before[i]!;
+        if (msg.role === 'tool' && !digests.has(msg.id)) {
+          const digested = { ...msg, content: digestToolOutput(msg.content, msg.id) };
+          const saved = cost(olderRendered[i]!) - cost(digested);
+          if (saved > 0) {
+            digests.add(msg.id);
+            olderRendered[i] = digested;
+            olderCost -= saved;
+          }
+        }
+      }
+    }
     while (start < before.length && olderCost > room) { olderCost -= cost(olderRendered[start]!); start += 1; }
   } else if (run.historyFloorId !== '') {
     let used = 0;
