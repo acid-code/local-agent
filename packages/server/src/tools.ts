@@ -8,6 +8,7 @@ import { lineDiff } from './coding.js';
 import { runPostEditDiagnostics } from './diagnostics.js';
 import { nid, now } from './util.js';
 import { locatePath, projectPath } from './workshops.js';
+import { rewriteSandboxCommand } from './tool-guidance.js';
 import type { Agent } from './db.js';
 import type { DockerCtl } from './docker.js';
 import { workbenchEnabled } from './workbench.js';
@@ -37,7 +38,7 @@ export interface ToolContext {
   sendPersonaMessage?: (to: string, text: string, files?: string[]) => Promise<string>;
   handoffToPersona?: (to: string, task: string, files?: string[]) => Promise<string>;
   libraryDir?: string;
-  roots?: { label: string; path: string; write?: boolean }[];
+  roots?: { label: string; path: string; write?: boolean; primary?: boolean }[];
   gitIdentity?: { name?: string; email?: string; sshKey?: string; token?: string | null };
   toolCallId?: string;
   setFocus?: (focus: string, phase?: WorkPhase) => void;
@@ -407,7 +408,7 @@ export const BUILTIN_TOOLS: Tool[] = [
     description: 'Run a shell command (hard limit: 4,000 characters; 64 KB captured output). Runs in the shared workbench container (Debian, node 22, python3, git). Never embed large files or heredocs (cat << EOF) in shell — use write_file (with append=true for chunks) or apply_patch, then run short commands.',
     parameters: obj({
       command: { type: 'string' },
-      cwd: { type: 'string', description: 'Project label when multiple projects are attached, or "workspace" for files in your own workspace.' },
+      cwd: { type: 'string', description: 'Project label (e.g. "local-agent") or "workspace". Your command already starts in that project root — do not cd into /data/repos/....' },
       use_vpn: { type: 'boolean', description: 'Optional (default false). ONLY set true when the user explicitly asks to route through VPN or a site is geo-blocked. Never enable for normal commands or web requests.' },
       why: { type: 'string', description: 'Optional 3-8 word intent shown in the step log.' },
     }, ['command']),
@@ -425,7 +426,7 @@ export const BUILTIN_TOOLS: Tool[] = [
       if (!command) throw new Error('Missing command.');
       if (command.length > 4000) throw new Error(`Command is too long (${command.length.toLocaleString('en-US')} chars; hard limit is 4,000 chars). Do NOT embed large files or heredocs in shell — write files with write_file (use append=true for chunks) or apply_patch, then run a short command.`);
       if (assessCommand(command) === 'blocked') throw new Error('That command is blocked.');
-      const cwd = (ctx.roots?.length ?? 0) > 0 ? projectPath(ctx.roots!, args.cwd ? String(args.cwd) : undefined, ctx.workspace, command) : ctx.workspace;
+      const cwd = (ctx.roots?.length ?? 0) > 0 ? projectPath(ctx.roots!, args.cwd ? String(args.cwd) : undefined, ctx.workspace, command, 'cwd') : ctx.workspace;
       if (!(await fs.access(cwd).then(() => true).catch(() => false))) {
         throw new Error(`Directory ${cwd} does not exist. Use your sandbox workspace (${ctx.workspace}) or create/clone a project under /data/workspaces/projects.`);
       }
@@ -457,9 +458,10 @@ export const BUILTIN_TOOLS: Tool[] = [
         const hostCwd = toHostBindPath(cwd);
         const image = await pickShellImage(cwd, ctx.docker);
         const shellBin = image.startsWith('alpine') ? 'sh' : 'bash';
+        const containerCmd = rewriteSandboxCommand(command, cwd);
         const result = await ctx.docker.runCollect({
           Image: image,
-          Cmd: [shellBin, '-lc', command],
+          Cmd: [shellBin, '-lc', containerCmd],
           WorkingDir: '/work',
           Labels: { 'local-agent.role': 'shell', 'local-agent.agent': ctx.agent.id },
           HostConfig: {

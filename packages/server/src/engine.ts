@@ -41,6 +41,7 @@ import { CODING_TOOLS, readPlan, replacePlan } from './coding.js';
 import { formatCitations, searchKnowledge } from './kb.js';
 import { kbSearchTool, loadSkillTool, setFocusTool, toolsFor, type Tool, type ToolContext } from './tools.js';
 import { COMPACT_CODING_TOOLS, CORE_TOOLS, LEAN_MIN_TOOLS, SEED_TOOLS, STABLE_FULL_MENU_MAX, findToolsTool, leanMenuEnabled, rankTools } from './toolsearch.js';
+import { buildNativeToolManifest, enrichToolError, suggestClosestTools, validateAndCoerceToolArgs } from './tool-guidance.js';
 import { FENCED_EDIT_HINT, extractFencedEdits } from './fenced-edits.js';
 import { listSkills, runSkillScript, skillCatalog } from './skills.js';
 import { getWorkshop, workshopBrief } from './workshops.js';
@@ -1670,6 +1671,17 @@ export class Engine {
         this.bumpTools(run.id, completed);
         continue;
       }
+      if (tool) {
+        const validated = validateAndCoerceToolArgs(tool, args);
+        if (!validated.ok) {
+          this.store.addStep({ runId: run.id, kind: 'contract', name: call.name, status: 'failed', input: args, output: validated.error, toolCallId: call.id, turn: run.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: validated.error, startedAt: now() });
+          this.persistTool(run, call, validated.error, 'failed', false);
+          completed.add(call.id);
+          this.bumpTools(run.id, completed);
+          continue;
+        }
+        args = validated.args;
+      }
       const modelForRepair = run.modelId ? this.store.getModel(run.modelId) : null;
       const checked = await checkOrRepair(toolArgumentsSchema(call.name), args, async (error) => {
         if (!modelForRepair) throw new Error(error);
@@ -1712,9 +1724,10 @@ export class Engine {
       if (!tool) {
         const liveLock = this.store.getRun(run.id) ?? run;
         const planBlocked = liveLock.cursor.stage === 'plan' && PLAN_READONLY_BLOCKED.has(call.name);
+        const suggestions = planBlocked ? [] : suggestClosestTools(call.name, tools);
         const msg = planBlocked
           ? 'Blocked by plan mode (read-only): finish investigating and call exit_plan_mode with your plan before editing files or running mutating commands.'
-          : `Unknown tool ${call.name}.`;
+          : `Unknown tool "${call.name}".${suggestions.length ? ` Did you mean: ${suggestions.join(', ')}?` : ''} Call find_tools({ query }) to discover available tools.`;
         this.persistTool(run, call, msg, planBlocked ? 'skipped' : 'failed');
         completed.add(call.id);
         this.bumpTools(run.id, completed);
@@ -1888,7 +1901,8 @@ export class Engine {
               ? `\n[thrash] Stopped retrying after ${failCount} failures on ${failTarget || call.name}. Summarize what worked and where you are blocked.`
               : '';
         this.store.updateStep(step.id, { status: 'failed', error: message, endedAt: now(), latencyMs: Date.now() - started });
-        this.persistTool(run, call, `Error: ${message}${recoveryHint(call.name, message)}${thrashNote}${loopNote}`, 'failed', false);
+        const extraHint = enrichToolError(tool, message);
+        this.persistTool(run, call, `Error: ${message}${recoveryHint(call.name, message)}${extraHint}${thrashNote}${loopNote}`, 'failed', false);
         if (run.cursor.helperId) {
           this.autonomy.noteProgress(run.cursor.helperId, { tool: call.name, summary: `${stepSummary}: ${message.slice(0, 60)}`, status: 'failed', at: now() });
         }
@@ -2222,25 +2236,33 @@ export class Engine {
       toolNames.includes('spawn_agent') && !run.cursor.helperId
         ? '\n\nMini-agents: use spawn_agent with role="research" (fast 4B read-only search/facts), role="verify" (fast 4B test/build runner), or role="coder" (main model in an isolated git worktree) and pass structured goal/scope/done_when. Collect results with helpers({action:"wait"}).'
         : '',
-      compactCoding ? '' : (() => {
+      compactCoding ? '\n\nNative tools first: always call your built-in tools directly (e.g. repo_memory, repo_search, git, read_file, find_tools) instead of writing shell/npx/python scripts to reimplement them.' : (() => {
         const caps: string[] = [];
-        if (toolNames.includes('make_slides')) caps.push('make_slides (real designed .pptx decks: hero title, split picture slides, cards, big-number stats, charts, kickers, source lines, notes. Always give most slides a real picture via image.query (short English search words) and vary layouts; read the DESIGN CHECK in the result and fix it with revise_file_id before replying. Never ship a plain text-only deck)');
-        if (toolNames.includes('fetch_image')) caps.push('fetch_image (search and download real high-resolution PNG/JPEG photos & scientific/medical diagrams from Wikimedia Commons or SearXNG as [file:<id>] to embed in slides or chat)');
-        if (toolNames.includes('read_slides')) caps.push('read_slides (inspect .pptx decks)');
-        if (toolNames.includes('read_image_text')) caps.push('read_image_text (run local OCR on images/screenshots)');
-        if (toolNames.includes('understand_image')) caps.push('understand_image (full multimodal vision analysis: scene description, colors/shades/hex codes, charts/numbers, layout, and text)');
-        if (toolNames.includes('browse')) caps.push('browse (live visual browser / surf tool: preferred over web_fetch for websites, stores, prices, product listings, JS-rendered pages, screenshots as [file:<id>] for understand_image, and click/fill/press/scroll)');
-        if (toolNames.includes('create_project')) caps.push('create_project (spin up a brand-new local git repo + optional private GitHub repo and start building immediately)');
-        if (toolNames.includes('vercel')) caps.push('vercel (inspect Vercel projects, deployments, build & runtime logs, env vars, Vercel Blob stores/diagnostics, update project settings/env vars, and trigger redeploys)');
-        if (toolNames.includes('turbo_inspect')) caps.push('turbo_inspect (inspect Turborepo monorepos, turbo.json strict env pass-through, vercel.json, and Next.js Blob image config)');
-        if (toolNames.includes('generate_image')) caps.push('generate_image (create images locally)');
-        if (toolNames.includes('propose_skill')) caps.push('propose_skill + run_skill_script (create reusable skills and custom scripts shared across all personas)');
-        if (toolNames.includes('repo_memory')) caps.push('repo_memory + repo_search (shared FTS5 symbol index & cross-agent architecture memory per repo)');
-        return caps.length
+        const described = new Set<string>();
+        const addCap = (names: string[], text: string) => {
+          caps.push(text);
+          for (const n of names) described.add(n);
+        };
+        if (toolNames.includes('make_slides')) addCap(['make_slides'], 'make_slides (real designed .pptx decks: hero title, split picture slides, cards, big-number stats, charts, kickers, source lines, notes. Always give most slides a real picture via image.query (short English search words) and vary layouts; read the DESIGN CHECK in the result and fix it with revise_file_id before replying. Never ship a plain text-only deck)');
+        if (toolNames.includes('fetch_image')) addCap(['fetch_image'], 'fetch_image (search and download real high-resolution PNG/JPEG photos & scientific/medical diagrams from Wikimedia Commons or SearXNG as [file:<id>] to embed in slides or chat)');
+        if (toolNames.includes('read_slides')) addCap(['read_slides'], 'read_slides (inspect .pptx decks)');
+        if (toolNames.includes('read_image_text')) addCap(['read_image_text'], 'read_image_text (run local OCR on images/screenshots)');
+        if (toolNames.includes('understand_image')) addCap(['understand_image'], 'understand_image (full multimodal vision analysis: scene description, colors/shades/hex codes, charts/numbers, layout, and text)');
+        if (toolNames.includes('browse')) addCap(['browse'], 'browse (live visual browser / surf tool: preferred over web_fetch for websites, stores, prices, product listings, JS-rendered pages, screenshots as [file:<id>] for understand_image, and click/fill/press/scroll)');
+        if (toolNames.includes('create_project')) addCap(['create_project'], 'create_project (spin up a brand-new local git repo + optional private GitHub repo and start building immediately)');
+        if (toolNames.includes('vercel')) addCap(['vercel'], 'vercel (inspect Vercel projects, deployments, build & runtime logs, env vars, Vercel Blob stores/diagnostics, update project settings/env vars, and trigger redeploys)');
+        if (toolNames.includes('turbo_inspect')) addCap(['turbo_inspect'], 'turbo_inspect (inspect Turborepo monorepos, turbo.json strict env pass-through, vercel.json, and Next.js Blob image config)');
+        if (toolNames.includes('generate_image')) addCap(['generate_image'], 'generate_image (create images locally)');
+        if (toolNames.includes('propose_skill')) addCap(['propose_skill', 'run_skill_script'], 'propose_skill + run_skill_script (create reusable skills and custom scripts shared across all personas)');
+        if (toolNames.includes('repo_memory')) addCap(['repo_memory', 'repo_search'], 'repo_memory + repo_search (shared FTS5 symbol index & cross-agent architecture memory per repo)');
+        const extraManifest = buildNativeToolManifest(menuTools, { compactCoding: false, alreadyDescribed: described });
+        const head = caps.length
           ? `\n\nActive built-in tools you can use right now regardless of persona: ${caps.join('; ')}. Never tell the user you cannot do these — call the tool directly. Take time to think deeply, verify your outputs, and loop to fix any mistake before giving your final answer.`
           : '';
+        return `${head}${extraManifest}`;
       })(),
     ].join('');
+    const compactManifest = compactCoding ? buildNativeToolManifest(menuTools, { compactCoding: true }) : '';
     const searchEnabled = compactCoding ? (run.cursor.extraTools ?? []).includes('web_search') : toolNames.includes('web_search');
     const searchFirstNote = searchEnabled
       ? '\n\nWeb lookup rule: call web_search (SearXNG) first to discover real URLs and facts; never invent URLs. When opening a website, store/shopping page (AliExpress, Amazon, eBay, etc.), product listing, live prices, JS-heavy page, or whenever the user asks to browse/surf/open a site, prefer browse (live browser) instead of web_fetch. Reserve web_fetch for lightweight static articles, manuals, or docs. If web_fetch returns nav chrome, missing prices, empty text, or a block/403, switch immediately to browse — do not keep calling web_fetch.'
@@ -2257,7 +2279,7 @@ export class Engine {
     // memory/date notes at the tail so prefix hits stay high across days and memory edits.
     const system = cacheFriendly
       ? `${agent.systemPrompt}${teamNote}${searchFirstNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${languageNote}${rulesNote}${sharedRepoNote}${memoryNote}${dateNote}`
-      : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
+      : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${compactManifest}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
     const preambleGuess = `${system}\n${notes.map((note) => note.content).join('\n')}`;
     if (model.providerId === 'prov_gemini' && estimateTokens(preambleGuess, 'gemini') > budget * 0.75) {
       const key = process.env.GEMINI_API_KEY;
@@ -2277,7 +2299,7 @@ export class Engine {
       if (frozen) {
         turnContext = frozen.turnContext;
       } else {
-        const parts = [chatWorkspaces.trim(), ...optionalParts.map((part) => part.text.trim())];
+        const parts = [chatWorkspaces.trim(), compactManifest.trim(), ...optionalParts.map((part) => part.text.trim())];
         const cap = (run.cursor.budgetOverride || budget) * 0.4;
         while (parts.length > 1 && estimateTokens(parts.join('\n\n'), tok) > cap) parts.pop();
         turnContext = parts.filter(Boolean).join('\n\n');
@@ -3526,19 +3548,19 @@ async function prepareRepos(store: Store, run: RunRow, stage: 'plan' | 'implemen
 }
 
 function turnRoots(store: Store, run: RunRow, dataDir = '') {
-  if (run.cursor.worktreePath) return [{ label: 'worktree', path: run.cursor.worktreePath, write: true }];
+  if (run.cursor.worktreePath) return [{ label: 'worktree', path: run.cursor.worktreePath, write: true, primary: true }];
   const session = store.getSession(run.sessionId);
   // Shared projects and workshops are the owner's. A member's persona works in its own workspace only.
   if ((store.getAgent(run.agentId)?.ownerId ?? OWNER_ID) !== OWNER_ID) return [];
   const write = run.cursor.stage === 'implement' || (session?.mode === 'code' && run.cursor.stage !== 'plan');
-  const roots = new Map<string, { label: string; path: string; write: boolean }>();
-  for (const repo of listSharedRepos(store)) roots.set(repo.path, { label: repo.label, path: repo.path, write });
+  const roots = new Map<string, { label: string; path: string; write: boolean; primary?: boolean }>();
+  for (const repo of listSharedRepos(store)) roots.set(repo.path, { label: repo.label, path: repo.path, write, primary: false });
   if (session?.workshopId) {
     for (const project of getWorkshop(store, session.workshopId)?.projects ?? []) {
-      roots.set(project.path, { label: project.label, path: project.path, write });
+      roots.set(project.path, { label: project.label, path: project.path, write, primary: true });
     }
   }
-  for (const root of chatWorkspacePaths(store, run.sessionId, OWNER_ID)) roots.set(root.path, { label: root.label, path: root.path, write });
+  for (const root of chatWorkspacePaths(store, run.sessionId, OWNER_ID)) roots.set(root.path, { label: root.label, path: root.path, write, primary: true });
   return [...roots.values()].filter((root) => !dataDir || !foreignPath(dataDir, OWNER_ID, root.path));
 }
 
@@ -3736,16 +3758,17 @@ export function stableJson(value: unknown): string {
   return JSON.stringify(sort(value ?? {}));
 }
 
-const CONTRACT_ALWAYS = new Set([
+export const CONTRACT_ALWAYS = new Set([
   'request_secret', 'kb_search', 'load_skill', 'manage_timer', 'manage_trigger',
-  'time_now', 'tasks', 'plan', 'enter_plan_mode', 'exit_plan_mode', 'set_focus', 'think', 'memory_file', 'search_chats', 'web_search', 'web_fetch',
-  'spawn_agent', 'helpers', 'propose_skill', 'read_output', 'run_skill_script',
+  'time_now', 'tasks', 'plan', 'enter_plan_mode', 'exit_plan_mode', 'set_focus', 'think', 'memory_file', 'remember', 'recall', 'search_chats', 'sqlite_query', 'web_search', 'web_fetch',
+  'spawn_agent', 'helpers', 'propose_skill', 'read_output', 'run_skill_script', 'run_tool_script',
   'find_context', 'share_file', 'make_slides', 'read_slides', 'slide_draft', 'fetch_image', 'browse', 'vpn', 'create_project', 'vercel', 'turbo_inspect', 'read_image_text', 'understand_image', 'generate_image', 'repo_sync',
+  'repo_memory', 'repo_search',
   'create_file', 'write_file', 'read_file', 'list_dir', 'grep', 'glob', 'apply_patch', 'shell', 'git', 'find_tools',
 ]);
 
 /** A contract limits a persona's built-in tools; connector (MCP) tools it was granted by allowlist or template stay callable. */
-function contractAllows(contract: { tools: string[] } | null, name: string, servers: Map<string, string>): boolean {
+export function contractAllows(contract: { tools: string[] } | null, name: string, servers: Map<string, string>): boolean {
   if (!contract || !contract.tools.length) return true;
   return contract.tools.includes(name) || CONTRACT_ALWAYS.has(name) || servers.has(name);
 }

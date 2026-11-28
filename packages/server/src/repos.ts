@@ -91,7 +91,7 @@ export function sharedRepoBrief(store: Store): string {
     const notes = notesFor(store, repo.label, 2).map((note) => note.body).join(' | ');
     return `- ${repo.label}: ${repo.path}${repo.remote ? ` (${repo.remote})` : ''}${brain ? `\n  ${brain}` : ''}${notes ? `\n  recent: ${notes}` : ''}`;
   });
-  return `\n\nShared repos already cloned locally (do NOT call repo_sync with a guessed URL; use repo_search/repo_memory/read_file "<label>/<path>", or git with project="<label>"):\n${lines.join('\n')}`;
+  return `\n\nShared repos already cloned locally (do NOT call repo_sync with a guessed URL). For repo indexing or shared architecture notes, call built-in repo_memory({ action: "index" | "read" | "update", repo: "<label>" }) or repo_search directly; use read_file "<label>/<path>", git({ project: "<label>" }), or shell({ cwd: "<label>" }) (shell mounts the repo directly as /work — do not cd /data/repos/...):\n${lines.join('\n')}`;
 }
 
 export function tryLockRepo(store: Store, label: string, runId: string, agentId: string): { ok: true } | { ok: false; holder: string } {

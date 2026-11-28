@@ -373,7 +373,7 @@ const resolveRepoArg = (store: Store, raw: string) => {
 export function repoMemoryTool(): Tool {
   return {
     name: 'repo_memory',
-    description: 'Read, update, or re-index shared architectural knowledge for a local/cloned repo. Shared across ALL personas (Coder, Assistant, Researcher, Home Admin) so discoveries persist cleanly between agents and chats.',
+    description: 'Built-in native tool (NOT a CLI or MCP tool) to read, update, or re-index (action="index") shared architectural knowledge & FTS5 symbol index for a local/cloned repo across ALL personas.',
     parameters: {
       type: 'object',
       properties: {

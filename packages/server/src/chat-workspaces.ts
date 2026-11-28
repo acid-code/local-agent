@@ -1,5 +1,6 @@
 import type { Store } from './db.js';
 import { gitStatus, listGitRoots, type GitRoot } from './gitops.js';
+import { repoBrainBrief } from './repo-brain.js';
 import { getWorkshop } from './workshops.js';
 
 /**
@@ -89,17 +90,19 @@ export async function chatWorkspaceBrief(store: Store, sessionId: string, ownerI
   const lines: string[] = [];
   for (const root of roots) {
     let line = `- ${root.label}: ${root.path}`;
+    const brain = repoBrainBrief(store, root.label);
     try {
       const status = await gitStatus(root.path);
       if (status.isRepo) {
         line += ` (git, branch ${status.branch ?? 'detached'}${status.ahead ? `, ${status.ahead} ahead` : ''}${status.behind ? `, ${status.behind} behind` : ''})`;
+        if (brain) line += `\n  ${brain}`;
         if (status.files.length) line += `\n  Uncommitted: ${status.files.slice(0, 12).map((file) => `${(file.index + file.work).trim() || '?'} ${file.path}`).join(', ')}${status.files.length > 12 ? ` and ${status.files.length - 12} more` : ''}`;
         if (status.log.length) line += `\n  Recent commits: ${status.log.slice(0, 3).map((commit) => `${commit.sha.slice(0, 7)} ${commit.subject}`).join('; ')}`;
-      } else line += ' (folder, not a git repo)';
-    } catch { line += ' (unreadable right now)'; }
+      } else line += ` (folder, not a git repo)${brain ? `\n  ${brain}` : ''}`;
+    } catch { line += ` (unreadable right now)${brain ? `\n  ${brain}` : ''}`; }
     lines.push(line);
   }
-  return `\n\nThis chat is attached to ${roots.length} workspace${roots.length === 1 ? '' : 's'}. Work only in these unless asked; name the workspace on git, shell and edits. Files the user @-mentions are attached to their message. Pull, push and commits on main wait for approval.\n${lines.join('\n')}`;
+  return `\n\nThis chat is attached to ${roots.length} workspace${roots.length === 1 ? '' : 's'}. Work in these by default: pass cwd="<label>" on shell (commands start directly in the repo root — do not cd /data/repos/...), project="<label>" on git, and "<label>/<path>" on file tools. Use built-in repo_memory/repo_search directly to read, search, or re-index attached repos. Pull, push and commits on main wait for approval.\n${lines.join('\n')}`;
 }
 
 /** Paths the agent may read and edit in this chat. */

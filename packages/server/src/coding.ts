@@ -460,7 +460,7 @@ export const CODING_TOOLS: Tool[] = [
       if (action === 'open_pr') return `Open a GitHub pull request${args.title ? `: ${String(args.title).slice(0, 80)}` : ''} into ${args.base || 'main'}`;
       if (action === 'push' || action === 'force-push') {
         try {
-          const cwd = projectPath(ctx?.roots ?? [], args.project ? String(args.project) : undefined, ctx?.workspace || '.');
+          const cwd = projectPath(ctx?.roots ?? [], args.project ? String(args.project) : undefined, ctx?.workspace || '.', '', 'project');
           const branch = execSyncBranch(cwd);
           return pushApproval(branch, action === 'force-push');
         } catch {
@@ -479,7 +479,7 @@ export const CODING_TOOLS: Tool[] = [
         for (const root of roots) parts.push(`# ${root.label}\n${await git(root.path, ['status', '--short', '--branch'], identity)}`);
         return parts.join('\n');
       }
-      const cwd = projectPath(roots, named, ctx.workspace);
+      const cwd = projectPath(roots, named, ctx.workspace, '', 'project');
       const label = roots.find((root) => root.path === cwd)?.label;
       const readOnlyAction = ['status', 'diff', 'log', 'fetch', 'branches', 'show'].includes(action) || (action === 'branch' && !String(args.name || '').trim());
       if (label && !readOnlyAction) {

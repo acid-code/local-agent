@@ -141,7 +141,13 @@ export function locatePath(input: {
   return null;
 }
 
-export function projectPath(roots: { label: string; path: string }[], project: string | undefined, workspace: string, hint = ''): string {
+export function projectPath(
+  roots: { label: string; path: string; primary?: boolean }[],
+  project: string | undefined,
+  workspace: string,
+  hint = '',
+  paramName = 'project',
+): string {
   if (project === 'workspace') return workspace;
   if (project) {
     const low = project.trim().toLowerCase();
@@ -158,12 +164,14 @@ export function projectPath(roots: { label: string; path: string }[], project: s
     if (inferred) return roots.find((root) => root.label === inferred)!.path;
     const byFile = inferByExistingFile(roots, workspace, hint);
     if (byFile) return byFile;
+    const primaries = roots.filter((root) => root.primary);
+    if (primaries.length === 1) return primaries[0]!.path;
     // General utility / package-install / script commands (e.g. pip install, python3, ffmpeg, node -e)
     // are not repo-specific: default to the persona's workspace instead of failing with "Name the project".
     if (workspace && /^\s*(?:pip3?|uv\s+pip|python3?|which|echo|env|ffmpeg|ffprobe|convert|curl|wget|node\s+(?:-e|--eval|--check))\b/i.test(hint || '')) {
       return workspace;
     }
-    throw new Error(`Name the project: ${[...roots.map((root) => root.label), 'workspace'].join(', ')}.`);
+    throw new Error(`Name the project by passing ${paramName}="${roots[0]!.label}" (options: ${[...roots.map((root) => root.label), 'workspace'].join(', ')}).`);
   }
   return workspace;
 }
