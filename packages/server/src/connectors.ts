@@ -592,6 +592,35 @@ async function runCdpSession(
   }
 }
 
+/** Parse JSON output from `obscura fetch --eval`, unwrapping the `-s` screenshot wrapper (`{ evaluation: ... }`) if present. */
+export function parseObscuraEvalOutput(stdout: string): { title?: string; href?: string; text?: string; elements?: string[]; loginDetected?: boolean } | null {
+  const tryParse = (raw: string): unknown => {
+    try {
+      const first = JSON.parse(raw);
+      return typeof first === 'string' ? JSON.parse(first) : first;
+    } catch {
+      return null;
+    }
+  };
+  let obj = tryParse(stdout);
+  if (!obj) {
+    const lines = stdout.split('\n').reverse();
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('"{')) {
+        obj = tryParse(trimmed);
+        if (obj) break;
+      }
+    }
+  }
+  if (obj && typeof obj === 'object' && 'evaluation' in obj) {
+    const inner = (obj as { evaluation?: unknown }).evaluation;
+    const unwrapped = typeof inner === 'string' ? tryParse(inner) : inner;
+    if (unwrapped && typeof unwrapped === 'object') obj = unwrapped;
+  }
+  return obj && typeof obj === 'object' ? (obj as { title?: string; href?: string; text?: string; elements?: string[]; loginDetected?: boolean }) : null;
+}
+
 /** Run lightweight Obscura fetch (~30-35 MB RAM) with JS rendering, stealth transport, optional proxy, and @eN extraction. */
 export async function runObscuraFetch(
   bin: string,
@@ -641,15 +670,7 @@ export async function runObscuraFetch(
       });
     });
 
-    let parsed: Partial<CdpSnap> = {};
-    try {
-      const direct = JSON.parse(stdout);
-      parsed = typeof direct === 'string' ? JSON.parse(direct) : direct;
-    } catch {
-      const line = stdout.split('\n').reverse().find((l) => l.trim().startsWith('{'));
-      if (line) parsed = JSON.parse(line);
-      else parsed = { title: '', href: url, text: stdout.slice(0, 10000), elements: [], loginDetected: false };
-    }
+    const parsed = parseObscuraEvalOutput(stdout) ?? { title: '', href: url, text: stdout.slice(0, 10000), elements: [], loginDetected: false };
     let png: Buffer | null = null;
     if (shotPath && fs.existsSync(shotPath)) {
       png = fs.readFileSync(shotPath);

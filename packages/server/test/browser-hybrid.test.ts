@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ToolCall } from '@local-agent/shared';
 import { buildApp } from '../src/app.js';
 import { resolveRefSelector } from '../src/browser.js';
-import { chooseBrowserEngine, shouldEscalateFromObscura } from '../src/connectors.js';
+import { chooseBrowserEngine, parseObscuraEvalOutput, shouldEscalateFromObscura } from '../src/connectors.js';
 import type { ModelProvider } from '../src/providers.js';
 
 const dirs: string[] = [];
@@ -73,6 +73,16 @@ describe('hybrid browser selection, @eN refs, escalation, and VPN schema gating'
     expect(resolveRefSelector(undefined, '@e4')).toBe('[data-la-ref="e4"]');
     expect(resolveRefSelector(undefined, 'e7')).toBe('[data-la-ref="e7"]');
     expect(resolveRefSelector(undefined, 'button.buy-now')).toBe('button.buy-now');
+  });
+
+  it('parses both plain Obscura --eval stdout and -s screenshot wrapped evaluation JSON', () => {
+    const plain = `Fetching https://example.com...\nPage loaded: https://example.com/ - "Example"\n{"title":"Example","href":"https://example.com/","text":"hello world","elements":["[e1] link \\"More\\""],"loginDetected":false}`;
+    expect(parseObscuraEvalOutput(plain)?.title).toBe('Example');
+    expect(parseObscuraEvalOutput(plain)?.elements).toEqual(['[e1] link "More"']);
+
+    const wrapped = `Fetching https://example.com...\nScreenshot written: /tmp/a.png (1234 bytes)\n{"evaluation":"{\\"title\\":\\"Shot\\",\\"href\\":\\"https://example.com/\\",\\"text\\":\\"body\\",\\"elements\\":[],\\"loginDetected\\":false}","controlledScroll":null}`;
+    expect(parseObscuraEvalOutput(wrapped)?.title).toBe('Shot');
+    expect(parseObscuraEvalOutput(wrapped)?.text).toBe('body');
   });
 
   it('gates use_vpn on browse tool schema dynamically based on VPN configuration', async () => {
