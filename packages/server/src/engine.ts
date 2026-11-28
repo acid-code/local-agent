@@ -47,6 +47,7 @@ import { getWorkshop, workshopBrief } from './workshops.js';
 import { chatWorkspaceBrief, chatWorkspacePaths, getChatWorkspaces, setChatWorkspaces } from './chat-workspaces.js';
 import { checkOrRepair, contractForAgent, mergeToolParameters, normalizeToolArgs, pickAutoRole, toolArgumentsSchema } from './contracts.js';
 import { addProjectNote, changesSince, ensureTaskBranch, isSmallEdit, listSharedRepos, matchRepos, refreshRepo, releaseRepoLocks, repoSyncTool, sharedRepoBrief, taskBranchName, tryLockRepo, type GitIdentity } from './repos.js';
+import { repoMemoryTool, repoSearchTool } from './repo-brain.js';
 import { isMissingModelError, isToolUnsupportedError, ollamaCapabilities, ollamaRoot } from './ollama.js';
 import { scanMachine } from './discovery.js';
 import { CrashError, InterruptedToolError, StopError, clampText, now } from './util.js';
@@ -621,6 +622,64 @@ export class Engine {
     if (!entry) return null;
     if (Date.now() - entry.updatedAt >= 60_000) return null;
     return entry.snapshot;
+  }
+
+  /** Pre-warm the invariant system prompt + canonical tool prefix on an idle llama-server so Turn 1 hits warm KV. */
+  async warmupLlamaPrefix(): Promise<{ warmed: boolean; reason: string; tokens?: number }> {
+    const provider = this.llama.provider();
+    const model = this.llama.model();
+    if (!provider?.baseUrl || !model) return { warmed: false, reason: 'no-llama-server' };
+    const root = provider.baseUrl.replace(/\/+$/, '').replace(/\/v1\/?$/, '');
+    try {
+      const slotRes = await this.fetchImpl(`${root}/slots`, { signal: AbortSignal.timeout(1500) });
+      if (slotRes.ok) {
+        const slots = await slotRes.json() as { is_processing?: boolean }[];
+        if (slots.some((s) => s.is_processing)) return { warmed: false, reason: 'busy' };
+      }
+    } catch {
+      return { warmed: false, reason: 'unreachable' };
+    }
+    const agents = this.store.listAgents(OWNER_ID);
+    const assistant = agents.find((a) => a.templateId === 'assistant') ?? agents[0];
+    if (!assistant) return { warmed: false, reason: 'no-agent' };
+
+    const offered = this.tools(assistant, 'chat', undefined, undefined, false, undefined, false, true, false);
+    const staticSystem = assistant.systemPrompt;
+    const teamList = agents.filter((a) => a.id !== assistant.id && !a.hidden);
+    const teamPart = teamList.length
+      ? `\n\nAvailable teammates you can consult or delegate to: ${teamList.slice(0, 12).map((t) => `${t.name}${t.title ? ` (${t.title})` : ''}`).join(', ')}.`
+      : '';
+    const searchPart = offered.some((t) => t.name === 'web_search')
+      ? '\n\nWeb lookup rule: call web_search (SearXNG) first to discover real URLs and facts; never invent URLs. When opening a website, store/shopping page (AliExpress, Amazon, eBay, etc.), product listing, live prices, JS-heavy page, or whenever the user asks to browse/surf/open a site, prefer browse (live browser) instead of web_fetch. Reserve web_fetch for lightweight static articles, manuals, or docs. If web_fetch returns nav chrome, missing prices, empty text, or a block/403, switch immediately to browse — do not keep calling web_fetch.'
+      : '';
+    const systemPrompt = `${staticSystem}${teamPart}${searchPart}${CITE_HINT}${HONESTY_RULE}${TASKS_HINT}`;
+    const toolDefs = offered.map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: t.description, parameters: t.parameters },
+    }));
+    const v1Base = provider.baseUrl.replace(/\/+$/, '').endsWith('/v1') ? provider.baseUrl.replace(/\/+$/, '') : `${root}/v1`;
+    try {
+      const res = await this.fetchImpl(`${v1Base}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: model.apiName,
+          messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: 'ready' }],
+          tools: toolDefs,
+          max_tokens: 1,
+          temperature: 0,
+          cache_prompt: true,
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!res.ok) return { warmed: false, reason: `http-${res.status}` };
+      const data = await res.json() as { usage?: { prompt_tokens?: number } };
+      const tokens = Number(data.usage?.prompt_tokens ?? 0) || undefined;
+      this.store.addLog('info', `Hot-started llama-server KV prefix for ${assistant.name}${tokens ? ` (${tokens} prompt tokens)` : ''}.`, undefined, 'providers');
+      return { warmed: true, reason: 'warmed', tokens };
+    } catch {
+      return { warmed: false, reason: 'timeout-or-error' };
+    }
   }
 
   /** Runs in flight in this process (any chat). */
@@ -2176,6 +2235,7 @@ export class Engine {
         if (toolNames.includes('turbo_inspect')) caps.push('turbo_inspect (inspect Turborepo monorepos, turbo.json strict env pass-through, vercel.json, and Next.js Blob image config)');
         if (toolNames.includes('generate_image')) caps.push('generate_image (create images locally)');
         if (toolNames.includes('propose_skill')) caps.push('propose_skill + run_skill_script (create reusable skills and custom scripts shared across all personas)');
+        if (toolNames.includes('repo_memory')) caps.push('repo_memory + repo_search (shared FTS5 symbol index & cross-agent architecture memory per repo)');
         return caps.length
           ? `\n\nActive built-in tools you can use right now regardless of persona: ${caps.join('; ')}. Never tell the user you cannot do these — call the tool directly. Take time to think deeply, verify your outputs, and loop to fix any mistake before giving your final answer.`
           : '';
@@ -2193,11 +2253,10 @@ export class Engine {
     const todayIso = (run.startedAt || new Date().toISOString()).slice(0, 10);
     const dateNote = `\n\nCurrent date: ${todayIso} (current year is ${todayIso.slice(0, 4)}; use ${todayIso.slice(0, 4)} when searching for current news, models, prices, or releases).`;
     // llama-server reuses the longest cached prompt prefix, and the hybrid Qwen3.6 cannot roll back into the middle of
-    // it. So for these models the prompt only ever grows within a run: the preamble and the per-run context are frozen
-    // at the first step, and notes (recovery, steering, nudges) are pinned once after the message that was last when
-    // they appeared, instead of being rewritten into an earlier message each step.
+    // it. Keep static persona rules & capabilities at the very front, semi-static repo docs/index next, and volatile
+    // memory/date notes at the tail so prefix hits stay high across days and memory edits.
     const system = cacheFriendly
-      ? `${agent.systemPrompt}${dateNote}${sharedRepoNote}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${languageNote}`
+      ? `${agent.systemPrompt}${teamNote}${searchFirstNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${languageNote}${rulesNote}${sharedRepoNote}${memoryNote}${dateNote}`
       : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
     const preambleGuess = `${system}\n${notes.map((note) => note.content).join('\n')}`;
     if (model.providerId === 'prov_gemini' && estimateTokens(preambleGuess, 'gemini') > budget * 0.75) {
@@ -2721,10 +2780,10 @@ export class Engine {
       }
     }
     if (permitted.some((tool) => tool.name === 'plan' && core.has('plan')) && !agent.toolAllowlist.includes('tasks')) core.delete('tasks');
-    const base = permitted.filter((tool) => core.has(tool.name));
+    const base = permitted.filter((tool) => core.has(tool.name)).sort((a, b) => a.name.localeCompare(b.name));
     const baseNames = new Set(base.map((tool) => tool.name));
-    const discoverable = permitted.filter((tool) => !baseNames.has(tool.name));
-    if (!discoverable.length) return permitted;
+    const discoverable = permitted.filter((tool) => !baseNames.has(tool.name)).sort((a, b) => a.name.localeCompare(b.name));
+    if (!discoverable.length) return [...base];
     if (run && run.cursor.extraTools === undefined) {
       const prev = stablePrefix
         ? this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.agentId === agent.id && r.cursor.extraTools !== undefined)
@@ -2841,6 +2900,8 @@ export class Engine {
         names.add('shell');
       }
       names.add('create_project');
+      names.add('repo_memory');
+      names.add('repo_search');
       names.add('vercel');
       names.add('turbo_inspect');
       if (this.vpn?.isConfigured()) names.add('vpn');
@@ -2867,14 +2928,14 @@ export class Engine {
     if (helper) for (const name of HELPER_DENIED) names.delete(name);
     // Built-in connectors the owner switched off take their tools with them.
     for (const name of disabledConnectorTools(this.store)) names.delete(name);
-    const catalog = [...toolsFor([...names]), ...CODING_TOOLS, requestSecretTool(), readOutputTool(), skillScriptTool(), kbSearchTool(), loadSkillTool(), setFocusTool(), repoSyncTool(), findContextTool(), shareFileTool(() => this.libraryDir), imageTool({ dataDir: this.libraryDir, fetchImpl: this.fetchImpl, memory: this.memory }), fetchImageTool({ dataDir: this.libraryDir, fetchImpl: this.fetchImpl }),     ...slidesTools({ dataDir: this.libraryDir, photo: async (query, ctx) => ({ fileId: (await fetchWebImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, searxngUrl: this.store.getSettings().searxngUrl || process.env.SEARXNG_URL || '' }, { query, ownerId: ctx.ownerId, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }), image: async (prompt, ctx) => { try { return { fileId: (await generateImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, memory: this.memory }, { prompt, ownerId: ctx.ownerId, shape: 'landscape', sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }; } catch { const searxngUrl = this.store.getSettings().searxngUrl || process.env.SEARXNG_URL || ''; return { fileId: (await fetchWebImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, searxngUrl }, { query: prompt, ownerId: ctx.ownerId, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }; } } }), ...this.autonomy.tools(), tasksTool(), enterPlanModeTool(), exitPlanModeTool(), memoryFileTool(), searchChatsTool(), proposeSkillTool(), ...CONNECTOR_TOOLS(), ...vercelTools(), ...(this.ocrReader ? [ocrTool(this.ocrReader)] : []), ...(this.imageAnalyzer ? [understandImageTool(this.imageAnalyzer)] : []), ...this.extraTools, ...mcp.map((row) => row.tool)];
+    const catalog = [...toolsFor([...names]), ...CODING_TOOLS, requestSecretTool(), readOutputTool(), skillScriptTool(), kbSearchTool(), loadSkillTool(), setFocusTool(), repoSyncTool(), repoMemoryTool(), repoSearchTool(), findContextTool(), shareFileTool(() => this.libraryDir), imageTool({ dataDir: this.libraryDir, fetchImpl: this.fetchImpl, memory: this.memory }), fetchImageTool({ dataDir: this.libraryDir, fetchImpl: this.fetchImpl }),     ...slidesTools({ dataDir: this.libraryDir, photo: async (query, ctx) => ({ fileId: (await fetchWebImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, searxngUrl: this.store.getSettings().searxngUrl || process.env.SEARXNG_URL || '' }, { query, ownerId: ctx.ownerId, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }), image: async (prompt, ctx) => { try { return { fileId: (await generateImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, memory: this.memory }, { prompt, ownerId: ctx.ownerId, shape: 'landscape', sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }; } catch { const searxngUrl = this.store.getSettings().searxngUrl || process.env.SEARXNG_URL || ''; return { fileId: (await fetchWebImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, searxngUrl }, { query: prompt, ownerId: ctx.ownerId, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }; } } }), ...this.autonomy.tools(), tasksTool(), enterPlanModeTool(), exitPlanModeTool(), memoryFileTool(), searchChatsTool(), proposeSkillTool(), ...CONNECTOR_TOOLS(), ...vercelTools(), ...(this.ocrReader ? [ocrTool(this.ocrReader)] : []), ...(this.imageAnalyzer ? [understandImageTool(this.imageAnalyzer)] : []), ...this.extraTools, ...mcp.map((row) => row.tool)];
     const seen = new Set<string>();
     const vpnConfigured = Boolean(this.vpn?.isConfigured());
     const chosen = catalog.filter((tool) => {
       if (!names.has(tool.name) || seen.has(tool.name)) return false;
       seen.add(tool.name);
       return true;
-    }).map((tool) => {
+    }).sort((a, b) => a.name.localeCompare(b.name)).map((tool) => {
       const merged = mergeToolParameters(tool.name, tool.parameters);
       if ((tool.name === 'shell' || tool.name === 'browse') && !vpnConfigured) {
         const props = { ...((merged.properties as Record<string, unknown> | undefined) ?? {}) };
@@ -2884,7 +2945,8 @@ export class Engine {
       return { ...tool, parameters: merged };
     });
     const servers = new Map(mcp.filter((row) => names.has(row.tool.name)).map((row) => [row.tool.name, row.serverName] as [string, string]));
-    return { tools: names.has('run_tool_script') ? [...chosen, toolScript(chosen)] : chosen, servers };
+    const full = names.has('run_tool_script') ? [...chosen, toolScript(chosen)].sort((a, b) => a.name.localeCompare(b.name)) : chosen;
+    return { tools: full, servers };
   }
 
   private contextFor(run: RunRow, signal: AbortSignal): ToolContext {

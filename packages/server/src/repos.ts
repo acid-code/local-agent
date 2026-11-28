@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { Store } from './db.js';
 import type { Tool } from './tools.js';
 import { nid, now } from './util.js';
+import { indexSharedRepo, repoBrainBrief } from './repo-brain.js';
 
 export interface SharedRepo {
   id: string;
@@ -86,10 +87,11 @@ export function sharedRepoBrief(store: Store): string {
   const repos = listSharedRepos(store);
   if (!repos.length) return '';
   const lines = repos.map((repo) => {
-    const notes = notesFor(store, repo.label, 3).map((note) => note.body).join(' | ');
-    return `- ${repo.label}: ${repo.path}${repo.remote ? ` (${repo.remote})` : ''}${notes ? `\n  recent: ${notes}` : ''}`;
+    const brain = repoBrainBrief(store, repo.label);
+    const notes = notesFor(store, repo.label, 2).map((note) => note.body).join(' | ');
+    return `- ${repo.label}: ${repo.path}${repo.remote ? ` (${repo.remote})` : ''}${brain ? `\n  ${brain}` : ''}${notes ? `\n  recent: ${notes}` : ''}`;
   });
-  return `\n\nShared repos already cloned locally (do NOT call repo_sync with a guessed URL; use read_file "<label>/<path>", or git with project="<label>" and action="fetch" / "branches" / "show"):\n${lines.join('\n')}`;
+  return `\n\nShared repos already cloned locally (do NOT call repo_sync with a guessed URL; use repo_search/repo_memory/read_file "<label>/<path>", or git with project="<label>"):\n${lines.join('\n')}`;
 }
 
 export function tryLockRepo(store: Store, label: string, runId: string, agentId: string): { ok: true } | { ok: false; holder: string } {
@@ -213,7 +215,9 @@ export async function syncSharedRepo(store: Store, dataDir: string, input: { lab
   const root = reposDir(dataDir);
   const existing = findExistingSharedRepo(store, input.label, input.url);
   if (existing && fs.existsSync(path.join(existing.path, '.git'))) {
-    return pullAndSummarize(existing.path, existing.label);
+    const summary = await pullAndSummarize(existing.path, existing.label);
+    await indexSharedRepo(store, existing).catch(() => undefined);
+    return summary;
   }
   if (input.url) {
     if (!safeRemote(input.url)) throw new Error('Use an https or git SSH remote.');
@@ -224,8 +228,10 @@ export async function syncSharedRepo(store: Store, dataDir: string, input: { lab
       const cloned = await git(root, ['clone', input.url, label]);
       if (!fs.existsSync(path.join(dest, '.git'))) return cloned;
     }
-    registerSharedRepo(store, { label, path: dest, remote: input.url });
-    return pullAndSummarize(dest, label);
+    const repo = registerSharedRepo(store, { label, path: dest, remote: input.url });
+    const summary = await pullAndSummarize(dest, label);
+    await indexSharedRepo(store, repo).catch(() => undefined);
+    return summary;
   }
   throw new Error('Name a shared repo, or pass a remote url to clone.');
 }

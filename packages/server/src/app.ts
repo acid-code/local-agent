@@ -207,7 +207,12 @@ export async function buildApp(options: {
       else if (result.action === 'error') store.addLog('warn', `Could not pin ${result.model}: ${result.detail}`, undefined, 'pinned');
     }
   };
-  if (options.startScheduler !== false) setTimeout(() => { void pinOnce(); }, 20_000).unref?.();
+  if (options.startScheduler !== false) {
+    setTimeout(() => { void pinOnce(); }, 20_000).unref?.();
+    if (!process.env.VITEST) {
+      setTimeout(() => { void engine.warmupLlamaPrefix().catch(() => undefined); }, 12_000).unref?.();
+    }
+  }
   const background = options.startScheduler === false ? [] : [
     setInterval(() => { void pinOnce(); }, 120_000),
     setInterval(() => {

@@ -555,6 +555,48 @@ Never change code or guess fixes before reproducing the failure and identifying 
 - **Match Voice & Register**: Keep Hebrew crisp, idiomatic, and modern (avoid stiff literal translations from English like "בצורה משמעותית" / "לגמרי לעשות"). Keep digits (0-9) and technical terms in English where standard in Israeli tech writing.
 - **Clarity First**: Lead with the bottom line; cut throat-clearing intros and redundant qualifiers.
 - **Bilingual Fidelity**: When translating or adapting between Hebrew and English, preserve meaning, formatting, links, and numbers faithfully while making phrasing natural in the target language.`),
+  grillMe: s('grill-me', 'Grill Me & Spec Alignment', 'Interview the user with 3-5 pointed questions on edge cases, constraints, and failure modes before writing non-trivial code or architectures.', `
+## Workflow
+1. Read relevant files and identify any ambiguity in requirements, failure handling, ownership, or backward compatibility.
+2. Ask **3–5 crisp multiple-choice or targeted questions** (numbered, with your recommended default marked) instead of guessing silently.
+3. Lock in acceptance criteria and exact verification checks once answered, then execute cleanly.`),
+  tdd: s('test-driven-development', 'Test-Driven Development (TDD)', 'Write a minimal failing test proving the bug or requirement first, implement the smallest passing fix, then refactor cleanly.', `
+## Red → Green → Refactor
+1. **Red**: Reproduce the bug or new behavior in a focused unit/integration test and confirm it fails for the expected reason.
+2. **Green**: Write the minimal production change required to make that test pass (no unrelated edits).
+3. **Refactor & Re-Verify**: Clean up duplication, keep helpers single-purpose, and run the full typecheck + test suite after the last edit.`),
+  verifyDone: s('verification-before-completion', 'Verification Before Completion', 'Never claim a bug is fixed or a feature works unless you ran a fresh check command after the final edit and report exact observed output.', `
+## Iron Rule
+- Zero unverified "done" claims: run the actual typecheck, build, test suite, or runtime probe **after your final edit**.
+- Cite exact pass/fail counts, exit status, and file paths directly observed in tool output.
+- If a check was skipped, mocked, or blocked, state that explicitly rather than claiming full verification.`),
+  sessionHandoff: s('session-handoff', 'Session Handoff & Context Reset', 'Compress a long conversation into a tight structured handoff note so work can resume immediately in a fast fresh chat.', `
+## Handoff Template
+1. **Goal & Current State**: 1–2 sentences on what is finished and what remains.
+2. **Confirmed Decisions**: Key architectural/user choices already locked in.
+3. **Modified Files & Commits**: Exact file paths and git commit hashes (if any).
+4. **Verified Checks**: Last commands run and exact results.
+5. **Next Exact Step**: One concrete prompt/command to resume in a clean chat.`),
+  conciseMode: s('concise-mode', 'Concise Engineering Mode', 'Keep responses dense with facts, code paths, commands, and results while stripping filler, repetition, and conversational fluff.', `
+## Rules
+- Lead directly with the answer, diff summary, or blocker.
+- Omit narration ("I will now...", "Great question!"), obvious recaps, and repeated lists.
+- Never omit safety warnings, failure modes, exact file paths, or verification numbers.`),
+  repoOnboarding: s('repo-onboarding', 'Repo Onboarding & Architecture Memory', 'Index a newly imported or unfamiliar repository, map its architecture and commands, and save a shared Repo Brain dossier for all agents.', `
+## Workflow
+1. Call \`repo_memory({ action: "index", repo: "<label>" })\` to refresh files, stack, commands, and exported symbols in FTS5.
+2. Query key entry points with \`repo_search\` and read rule files (\`AGENTS.md\`, \`CLAUDE.md\`, \`package.json\`).
+3. Save a crisp shared dossier with \`repo_memory({ action: "update", repo: "<label>", architecture, conventions, pitfalls })\` covering data flow, build/test commands, and runtime caveats so every persona benefits immediately.`),
+  sqliteCraft: s('sqlite-schema-migrations', 'SQLite, WAL & FTS5 Craft', 'Design safe additive SQLite schema migrations, FTS5 search indexes, WAL concurrency, and parameterized queries with zero data loss.', `
+## Guardrails
+1. **Additive Migrations**: Inspect columns with \`PRAGMA table_info(table)\` before \`ALTER TABLE ADD COLUMN\`; wrap multi-table backfills in explicit \`BEGIN IMMEDIATE ... COMMIT / ROLLBACK\`.
+2. **Prepared Statements Only**: Always use \`?\` parameter binding; escape/sanitize user text before FTS5 \`MATCH\` and fall back cleanly on punctuation queries.
+3. **Indexes & WAL**: Add composite indexes for hot \`WHERE/ORDER BY\` queries, keep WAL mode active, and close temporary connections cleanly in tests.`),
+  webExtraction: s('web-extraction-obscura', 'Structured Web Extraction (Obscura)', 'Extract structured tables and product listings fast using browse (Obscura low-RAM engine, @e1/@e2 refs), validating prices and variants.', `
+## Workflow
+1. Prefer \`browse\` with concise URLs (uses Obscura ~35 MB RAM by default in \`auto\` mode); set \`use_vpn: true\` only when geo-blocked.
+2. Use interactive refs (\`ref: "e3"\` or \`selector: "@e3"\`) from \`Interactive elements:\` for clicking pagination, sorting, or opening variants instead of guessing brittle CSS selectors.
+3. Normalize currency, shipping, and variant capacity cleanly into a verifiable table without inventing missing numbers.`),
 };
 
 export interface CuratedSkillPack {
@@ -568,8 +610,14 @@ export const CURATED_SKILL_PACKS: CuratedSkillPack[] = [
   {
     id: 'coding-pro',
     name: 'Coding & Architecture Pro',
-    description: 'Systematic debugging, architecture reviews, Next.js/Turborepo/Vercel ops, and MCP/skill authoring.',
-    skills: [SK.systematicDebugging, SK.architectureReview, SK.nextjsVercelOps, SK.mcpSkillBuilder],
+    description: 'Systematic debugging, architecture reviews, Next.js/Turborepo/Vercel ops, SQLite/FTS5, and MCP/skill authoring.',
+    skills: [SK.systematicDebugging, SK.architectureReview, SK.nextjsVercelOps, SK.sqliteCraft, SK.mcpSkillBuilder],
+  },
+  {
+    id: 'superpowers-workflow',
+    name: 'Superpowers Workflow & Discipline',
+    description: 'Pre-build spec grilling, TDD loop, strict verification before completion, session handoff, concise replies, and shared repo onboarding.',
+    skills: [SK.grillMe, SK.tdd, SK.verifyDone, SK.sessionHandoff, SK.conciseMode, SK.repoOnboarding],
   },
   {
     id: 'design-presentations',
@@ -580,8 +628,8 @@ export const CURATED_SKILL_PACKS: CuratedSkillPack[] = [
   {
     id: 'research-shopping',
     name: 'Deep Research, Hardware & Shopping',
-    description: 'Live store price/spec comparisons (AliExpress/Amazon), ROCm/llama.cpp benchmarking, and source triangulation.',
-    skills: [SK.deepShoppingCompare, SK.gpuLlmBenchmark, SK.triangulate, SK.citation, SK.factcheck],
+    description: 'Live store price/spec comparisons (Obscura + Chromium), ROCm/llama.cpp benchmarking, structured extraction, and source triangulation.',
+    skills: [SK.deepShoppingCompare, SK.webExtraction, SK.gpuLlmBenchmark, SK.triangulate, SK.citation, SK.factcheck],
   },
   {
     id: 'ops-security',

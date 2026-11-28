@@ -294,6 +294,31 @@ export class Store {
         repo_label TEXT NOT NULL, agent_id TEXT NOT NULL, last_sha TEXT NOT NULL, seen_at TEXT NOT NULL,
         PRIMARY KEY (repo_label, agent_id)
       );
+      CREATE TABLE IF NOT EXISTS repo_index (
+        repo_label TEXT PRIMARY KEY,
+        head_sha TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        stack_json TEXT NOT NULL DEFAULT '[]',
+        commands_json TEXT NOT NULL DEFAULT '{}',
+        file_count INTEGER NOT NULL DEFAULT 0,
+        symbol_count INTEGER NOT NULL DEFAULT 0,
+        indexed_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS repo_knowledge (
+        repo_label TEXT PRIMARY KEY,
+        architecture TEXT NOT NULL DEFAULT '',
+        conventions TEXT NOT NULL DEFAULT '',
+        pitfalls TEXT NOT NULL DEFAULT '',
+        updated_by TEXT,
+        head_sha TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS repo_symbols_fts USING fts5(
+        repo_label UNINDEXED,
+        rel_path,
+        symbols,
+        preview
+      );
     `);
     // Accounts: the owner plus optional members. Every user-owned row carries owner_id ('owner' for the owner).
     this.db.exec(`

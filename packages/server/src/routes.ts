@@ -52,6 +52,7 @@ import type { Bus } from './bus.js';
 import type { PrefillSnapshot } from './providers.js';
 import type { Engine } from './engine.js';
 import { git, listSharedRepos, registerSharedRepo } from './repos.js';
+import { getRepoBrain, indexSharedRepo, updateRepoKnowledge } from './repo-brain.js';
 import { isInside } from '@local-agent/shared';
 import { CONTEXT_MARK, expandMentions } from './mentions.js';
 import { cloneInto, gitRoot, gitStatus, listDir, listGitRoots, openPullRequest, pushBranch, readExcerpt, validBranch } from './gitops.js';
@@ -1063,6 +1064,7 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
     const label = (body.name || path.basename(target)).trim().slice(0, 60);
     const existing = listSharedRepos(store).find((r) => path.resolve(r.path) === target);
     const repo = existing ?? registerSharedRepo(store, { label, path: target, remote: null });
+    await indexSharedRepo(store, repo).catch(() => undefined);
     if (body.sessionId) {
       mustOwn(store, req, 'session', body.sessionId, 'Chat not found.');
       const rootEntry = listGitRoots(store, me(req)).find((r) => path.resolve(r.path) === target);
@@ -1118,6 +1120,7 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
     }
     const existing = listSharedRepos(store).find((r) => path.resolve(r.path) === target);
     const repo = existing ?? registerSharedRepo(store, { label: safeName, path: target, remote: body.cloneUrl });
+    await indexSharedRepo(store, repo).catch(() => undefined);
     if (body.sessionId) {
       mustOwn(store, req, 'session', body.sessionId, 'Chat not found.');
       const rootEntry = listGitRoots(store, me(req)).find((r) => path.resolve(r.path) === target);
@@ -1858,6 +1861,37 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
       },
     };
   });
+  app.get('/api/repos/:label/brain', async (req) => {
+    const { label } = req.params as { label: string };
+    const repo = listSharedRepos(store).find((r) => r.label === label);
+    if (!repo) throw http(404, 'Shared repo not found.');
+    return getRepoBrain(store, repo.label);
+  });
+  app.post('/api/repos/:label/index', async (req) => {
+    const { label } = req.params as { label: string };
+    const repo = listSharedRepos(store).find((r) => r.label === label);
+    if (!repo) throw http(404, 'Shared repo not found.');
+    return { index: await indexSharedRepo(store, repo) };
+  });
+  app.put('/api/repos/:label/knowledge', async (req) => {
+    const { label } = req.params as { label: string };
+    const repo = listSharedRepos(store).find((r) => r.label === label);
+    if (!repo) throw http(404, 'Shared repo not found.');
+    const body = parse(z.object({
+      architecture: z.string().optional(),
+      conventions: z.string().optional(),
+      pitfalls: z.string().optional(),
+    }), req.body);
+    return {
+      knowledge: updateRepoKnowledge(store, {
+        label: repo.label,
+        ...body,
+        updatedBy: accountOf(req).username,
+        headSha: getRepoBrain(store, repo.label).index?.headSha ?? null,
+      }),
+    };
+  });
+  app.post('/api/llm/warmup', async () => engine.warmupLlamaPrefix());
   app.get('/api/resources/trends', async (req) => {
     const hours = Number((req.query as { hours?: string }).hours || 24);
     const since = new Date(Date.now() - hours * 3600_000).toISOString();

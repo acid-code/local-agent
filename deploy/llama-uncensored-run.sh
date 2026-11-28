@@ -35,10 +35,15 @@ cache_k="${LLAMA_UNCENSORED_CACHE_K:-q8_0}"
 cache_v="${LLAMA_UNCENSORED_CACHE_V:-q8_0}"
 [[ -n "$cache_k" ]] && args+=(-ctk "$cache_k")
 [[ -n "$cache_v" ]] && args+=(-ctv "$cache_v")
-extra_raw="${LLAMA_UNCENSORED_EXTRA_ARGS---cache-ram 2048}"
+extra_raw="${LLAMA_UNCENSORED_EXTRA_ARGS---cache-ram 4096 --slot-save-path /opt/llama-server/slot-cache}"
 if [[ -n "$extra_raw" ]]; then
   # shellcheck disable=SC2206
   extra=($extra_raw)
+  for ((i=0; i<${#extra[@]}; i++)); do
+    if [[ "${extra[i]}" == "--slot-save-path" && -n "${extra[i+1]:-}" ]]; then
+      mkdir -p "${extra[i+1]}" 2>/dev/null || true
+    fi
+  done
   args+=("${extra[@]}")
 fi
 

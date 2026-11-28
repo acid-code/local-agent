@@ -25,10 +25,45 @@ def healthy(port):
         return False
 
 
+def save_slot(port, filename):
+    """Best-effort KV slot persistence before stopping a model (no-op unless --slot-save-path is active)."""
+    try:
+        import urllib.request
+        body = json.dumps({"filename": filename}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/slots/0?action=save",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def restore_slot(port, filename):
+    """Best-effort KV slot restore after starting a model to avoid cold prefix prefill."""
+    try:
+        import urllib.request
+        body = json.dumps({"filename": filename}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/slots/0?action=restore",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
 def switch_uncensored():
     if healthy(8081):
         return 200, {"ok": True, "alreadyActive": True}
     if healthy(8080):
+        save_slot(8080, "qwen-slot0.bin")
         stopped = run("systemctl", "stop", "llama-server", timeout=90)
         if stopped.returncode != 0:
             return 503, {"ok": False, "error": stopped.stdout.strip()}
@@ -56,6 +91,7 @@ def switch_uncensored():
             import urllib.request
             with urllib.request.urlopen("http://127.0.0.1:8081/health", timeout=2) as response:
                 if response.status == 200:
+                    restore_slot(8081, "uncensored-slot0.bin")
                     return 200, {"ok": True}
         except Exception:
             pass
@@ -67,6 +103,7 @@ def switch_qwen():
     if healthy(8080):
         return 200, {"ok": True, "alreadyActive": True}
     if healthy(8081):
+        save_slot(8081, "uncensored-slot0.bin")
         stopped = run("systemctl", "stop", "llama-uncensored", timeout=90)
         if stopped.returncode != 0:
             return 503, {"ok": False, "error": stopped.stdout.strip()}
@@ -87,6 +124,7 @@ def switch_qwen():
         return 503, {"ok": False, "error": started.stdout.strip()}
     for _ in range(90):
         if healthy(8080):
+            restore_slot(8080, "qwen-slot0.bin")
             return 200, {"ok": True}
         time.sleep(2)
     return 503, {"ok": False, "error": "Qwen llama-server did not become healthy"}

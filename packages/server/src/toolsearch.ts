@@ -10,7 +10,7 @@ import type { Tool } from './tools.js';
 export const CORE_TOOLS = [
   'read_file', 'write_file', 'create_file', 'list_dir', 'grep', 'glob', 'shell', 'git', 'web_search', 'browse', 'web_fetch',
   'request_secret', 'read_output', 'kb_search', 'load_skill', 'tasks', 'enter_plan_mode', 'think', 'set_focus', 'time_now', 'memory_file',
-  'spawn_agent', 'helpers', 'share_file', 'find_tools',
+  'repo_search', 'repo_memory', 'spawn_agent', 'helpers', 'share_file', 'find_tools',
 ];
 
 /** Lean coding-first core toolset for Pi/Cline-style compact coding mode (discoverable tools stay reachable via find_tools). */
@@ -37,6 +37,7 @@ const SYNONYMS: Record<string, string[]> = {
   image: ['picture', 'photo', 'png', 'jpg', 'תמונה'],
   slides: ['presentation', 'presentations', 'deck', 'pptx', 'powerpoint', 'slide', 'מצגת', 'שקפים', 'שקופיות', 'שקף'],
   github: ['repo', 'repository', 'pull', 'pr', 'issue', 'commit'],
+  architecture: ['repo', 'repo_memory', 'repo_search', 'symbol', 'index', 'codebase', 'dossier'],
   deploy: ['vercel', 'deployment', 'hosting', 'domain'],
   remind: ['reminder', 'timer', 'alarm', 'תזכורת'],
   trigger: ['when', 'watch', 'webhook'],
