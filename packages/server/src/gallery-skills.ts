@@ -12,9 +12,10 @@ Use whenever the user asks for a presentation, slide deck, pitch, lecture, or Po
 ## Core Principle (No Text Dumps)
 Every slide should look like a magazine spread or keynote slide designed by a visual director — **35–45% clean whitespace**, clear visual hierarchy, and scannable phrasing. Put detailed narration in \`notes\`, NEVER on the slide canvas.
 
-## Step 1 — Storyboard & Palette
-1. For decks > 6 slides, propose a quick 1-line slide plan first if scope is ambiguous; otherwise build directly.
-2. Pick ONE theme tailored to the topic:
+## Step 1 — Storyboard, Pacing & Palette
+1. Aim for **8–18 focused slides** for a live talk (~1.5–2 minutes per slide) rather than 25+ repetitive slides. Never invent made-up authors like "שם1, שם2" — omit \`author\` unless the user gave one.
+2. Frame hero & closing slides with high contrast ("sandwich" structure: bold dark \`title\` / \`section\` / \`quote\` moments framing bright content slides). Keep **60–70% dominant neutral/base tone** + one consistent accent colour + one repeating visual motif (rounded photo frames or numbered cards).
+3. Pick ONE theme tailored to the topic:
    - **clinical**: Medicine, biotech, pharma, research (teal + deep navy).
    - **ocean**: Business, SaaS, cloud, strategy (cyan + slate).
    - **midnight**: Executive tech, AI, hardware, product launches (dark navy + sky blue).
@@ -24,7 +25,7 @@ Every slide should look like a magazine spread or keynote slide designed by a vi
    - **warm** / **dark** / **light**: General alternatives.
 
 ## Step 2 — Visual Rhythm & Layout Variety
-Never put 3 bullets-style slides in a row. Alternate purposefully across these 12 layouts:
+Always pass \`layout: "..."\` (NOT \`type\`). Never put 2 identical visual layouts back-to-back where variation fits, and NEVER 3 bullets-style slides in a row. Alternate purposefully across these 12 layouts:
 - **title**: Hero opening slide — ALWAYS include a striking background photo (\`image: { query: "..." }\` or \`prompt\`).
 - **section**: Bold numbered chapter divider to structure multi-part lectures cleanly.
 - **split**: Full-height photo/diagram on one half + 3–4 short bullets on the other (workhorse layout!).
@@ -45,12 +46,13 @@ Never put 3 bullets-style slides in a row. Alternate purposefully across these 1
 - **Hebrew**: Set \`lang: "he"\` (or \`"auto"\`). Keep modern natural Hebrew, plural audience address, digits for numbers/dates/₪, and right-to-left flow.
 - **Large decks (6+ slides)**: Call \`slide_draft\` (\`action: "start"\`, then \`action: "add"\` in batches of 3–5 slides via \`slides: [...]\`), then render once with \`make_slides({ draft_id })\`.
 
-## Step 4 — Mandatory Design QA Loop
-Read the \`DESIGN CHECK\` output returned by \`make_slides\`. If ANY slide is flagged bare, repetitive, text-heavy, or missing a picture, call \`read_slides\`, improve the weak slides (split dense points, swap \`bullets\` to \`split\`/\`comparison\`/\`timeline\`/\`cards\`/\`stats\`, add \`image.query\` or \`source\`), and call \`make_slides({ revise_file_id })\` BEFORE giving your final answer.
+## Step 4 — Mandatory Design QA & Chat Delivery Loop
+1. Read the \`DESIGN CHECK\` output returned by \`make_slides\`. If ANY slide is flagged bare, repetitive, text-heavy, or missing a picture, call \`read_slides\`, improve the weak slides (split dense points, swap \`bullets\` to \`split\`/\`comparison\`/\`timeline\`/\`cards\`/\`stats\`, add \`image.query\` or \`source\`), and call \`make_slides({ revise_file_id })\` BEFORE giving your final answer.
+2. **Delivery Rule**: \`make_slides\` saves AND publishes the \`.pptx\` directly into the chat Library as \`[file:<id>]\`. It does NOT write a file into \`/workspaces\`. **NEVER** run \`find\`/\`ls\`/\`shell\` looking for the \`.pptx\`, **NEVER** call \`share_file\`, and **NEVER** install or run \`python-pptx\`/\`pptxgenjs\` — simply write \`[file:<id>]\` directly in your reply to show the interactive deck preview and download card!
 
 ## Never
-- Write raw Python/JS pptxgenjs shell scripts or call localhost HTTP endpoints instead of \`make_slides\`.
-- Dump paragraphs onto slides, exceed 5 bullets, or fabricate numbers/charts/sources.
+- Search disk for \`.pptx\` files created by \`make_slides\`, call \`share_file\` on a \`file_...\` ID, or write raw Python/JS pptxgenjs shell scripts.
+- Dump paragraphs onto slides, exceed 5 bullets, invent dummy names ("שם1, שם2"), or fabricate numbers/charts/sources.
 - Ship a plain text-only deck without resolving \`DESIGN CHECK\` warnings.`),
   // ── Research ──
   triangulate: s('source-triangulation', 'Source triangulation', 'Verify a claim with three independent sources of different types before stating it as fact.', `

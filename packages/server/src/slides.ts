@@ -75,12 +75,18 @@ export function deckIsHebrew(spec: DeckSpec) {
   return isHebrewText([spec.title, ...spec.slides.flatMap((slide) => [slide.title, slide.subtitle ?? '', ...(slide.bullets ?? [])])].join('\n'));
 }
 
+const VALID_LAYOUTS = new Set(['title', 'bullets', 'chart', 'image', 'quote', 'section', 'split', 'cards', 'stats', 'comparison', 'timeline', 'table']);
+
 export function validateDeck(raw: unknown): DeckSpec {
   const spec = raw as DeckSpec;
   if (!spec || typeof spec !== 'object' || typeof spec.title !== 'string' || !Array.isArray(spec.slides) || !spec.slides.length) throw new Error('A deck needs a title and at least one slide.');
   if (spec.slides.length > 40) throw new Error('Keep a deck to 40 slides or fewer.');
   for (const [index, slide] of spec.slides.entries()) {
     if (!slide || typeof slide.title !== 'string') throw new Error(`Slide ${index + 1} needs a title.`);
+    const legacyType = (slide as { type?: unknown }).type;
+    if (!slide.layout && typeof legacyType === 'string' && VALID_LAYOUTS.has(legacyType.trim().toLowerCase())) {
+      slide.layout = legacyType.trim().toLowerCase() as SlideSpec['layout'];
+    }
     slide.title = slide.title.trim().slice(0, 70);
     if (!slide.title) throw new Error(`Slide ${index + 1} needs a non-empty title.`);
     if (slide.bullets) slide.bullets = slide.bullets.map((line) => line.trim()).filter(Boolean);
@@ -623,7 +629,7 @@ export function slidesTools(deps: SlideDeps): Tool[] {
         imageQueries: spec.slides.map((slide) => slide.image?.query).filter(Boolean),
         lint,
       }, 'slides');
-      return `Saved [file:${file.id}] (${spec.slides.length} slides, ${rtl ? 'Hebrew, right-to-left' : 'left-to-right'}, font ${spec.font}${images.size ? `, ${images.size} of ${spec.slides.length} slides with a picture` : ', no pictures'}). ${notes.join(' ')}${lint.length ? ` DESIGN CHECK - fix before replying (call make_slides again with revise_file_id="${file.id}"): ${lint.join(' ')}` : ' Design check passed.'} Mention [file:${file.id}] in the reply; the user can preview it and ask for changes.`;
+      return `Saved and published to the chat Library as [file:${file.id}] (${spec.slides.length} slides, ${rtl ? 'Hebrew, right-to-left' : 'left-to-right'}, font ${spec.font}${images.size ? `, ${images.size} of ${spec.slides.length} slides with a picture` : ', no pictures'}). ALREADY SHARED — do NOT search disk with shell/find, do NOT call share_file, and do NOT rebuild with python-pptx/pptxgenjs. ${notes.join(' ')}${lint.length ? ` DESIGN CHECK - fix before replying (call make_slides again with revise_file_id="${file.id}"): ${lint.join(' ')}` : ' Design check passed.'} Include [file:${file.id}] directly in your reply so the preview and download card appear in chat.`;
     },
   };
   const read: Tool = {

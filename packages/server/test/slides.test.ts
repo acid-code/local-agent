@@ -4,12 +4,14 @@ import path from 'node:path';
 import JSZip from 'jszip';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
-import { filePath, saveFile } from '../src/files.js';
+import { filePath, saveFile, shareFileTool } from '../src/files.js';
 import { mockPng } from '../src/images.js';
 import { GALLERY } from '../src/gallery.js';
-import { buildDeck, lintDeck, makeEot, readDeckSpec, readDeckText, slidesTools, type DeckSpec, type DeckTheme } from '../src/slides.js';
+import { buildDeck, lintDeck, makeEot, readDeckSpec, readDeckText, slidesTools, validateDeck, type DeckSpec, type DeckTheme } from '../src/slides.js';
 import { renderSkillMd, saveSkill, skillCatalog } from '../src/skills.js';
 import { SK } from '../src/gallery-skills.js';
+import type { ModelProvider } from '../src/providers.js';
+import { ScriptedProvider } from '../src/providers.js';
 import type { ToolContext } from '../src/tools.js';
 
 const dirs: string[] = [];
@@ -315,6 +317,63 @@ describe('designed deck layouts', () => {
     await saveSkill(built.store, dir, renderSkillMd(SK.slides), SK.slides.slug);
     expect(skillCatalog(built.store, agent.id, 'make a presentation about AI')).toContain('The skill hebrew-slides fits this message. Call load_skill');
     expect(skillCatalog(built.store, agent.id, 'תכין לי מצגת יפה על בינה מלאכותית')).toContain('The skill hebrew-slides fits this message. Call load_skill');
+    await built.app.close();
+  });
+
+  it('aliases legacy slide.type to slide.layout, handles share_file on existing Library ids, and auto-attaches [file:<id>]', async () => {
+    const aliased = validateDeck({
+      title: 'Aliased Deck',
+      slides: [
+        { type: 'title', title: 'Cover', source: 'NIH' },
+        { type: 'cards', title: 'Key Facts', bullets: ['**One:** first', '**Two:** second'], source: 'NIH' },
+        { type: 'stats', title: 'Metrics', stats: [{ value: '95%', label: 'accuracy' }], source: 'NIH' },
+      ],
+    });
+    expect(aliased.slides.map((s) => s.layout)).toEqual(['title', 'cards', 'stats']);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-slide-deliver-')); dirs.push(dir);
+    const provider = new ScriptedProvider([
+      {
+        toolCalls: [{
+          id: 'tc1',
+          name: 'make_slides',
+          arguments: JSON.stringify({
+            deck: {
+              title: 'Quick Deck',
+              lang: 'en',
+              slides: [
+                { layout: 'title', title: 'Quick Deck', source: 'Internal' },
+                { layout: 'stats', title: 'Impact', stats: [{ value: '2x', label: 'faster' }], source: 'Internal' },
+              ],
+            },
+          }),
+        }],
+      },
+      { text: 'Here is the presentation summary.' },
+    ]) as unknown as ModelProvider;
+
+    const built = await buildApp({ dataDir: dir, startScheduler: false, serveWeb: false, providerOverride: () => provider });
+    await built.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'asaf', password: pw('owner') } });
+    const agent = built.store.listAgents()[0]!;
+    const session = built.store.createSession({ agentId: agent.id, ownerId: agent.ownerId });
+
+    const run = await built.engine.startTurn({ sessionId: session.id, agentId: agent.id, content: 'Make a quick deck' });
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (['completed', 'failed'].includes(built.store.getRun(run.id)?.status ?? '')) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const msgs = built.store.listMessages(session.id);
+    const makeStep = built.store.listSteps(run.id).find((s) => s.name === 'make_slides');
+    expect(String(makeStep?.output || '')).toContain('ALREADY SHARED');
+    const fid = /\[file:(file_[a-z0-9]+)\]/.exec(String(makeStep?.output || ''))![1]!;
+    const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
+    expect(lastAssistant?.content).toContain(`[file:${fid}]`);
+
+    const shareTool = shareFileTool(() => dir);
+    const shareRes = await shareTool.execute({ path: fid }, { agent, store: built.store, sessionId: session.id, workspace: dir } as unknown as ToolContext);
+    expect(shareRes).toContain(`Already shared in the chat Library as [file:${fid}]`);
     await built.app.close();
   });
 });

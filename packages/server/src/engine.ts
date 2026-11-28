@@ -577,6 +577,20 @@ export class Engine {
    * Before, the failure only lived on the run, so the next turn ("what was your last action?") saw no trace of it
    * and the model answered as if the work never happened. History is never dropped on failure.
    */
+  /** Returns the latest Library `[file:<id>]` published by make_slides during this run, so replies never drop it. */
+  private lastRunPublishedSlideFile(runId: string): string | null {
+    const steps = this.store.listSteps(runId);
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const s = steps[i]!;
+      if (s.kind !== 'tool' || s.status !== 'completed') continue;
+      const raw = typeof s.output === 'string' ? s.output : JSON.stringify(s.output ?? '');
+      if (s.name !== 'make_slides' && !(s.name === 'run_tool_script' && /make_slides/i.test(raw))) continue;
+      const matches = [...raw.matchAll(/\[file:(file_[a-z0-9]+)\]/gi)];
+      if (matches.length) return matches[matches.length - 1]![1]!;
+    }
+    return null;
+  }
+
   private recordFailure(run: RunRow, message: string) {
     const model = run.modelId ? this.store.getModel(run.modelId) : null;
     const done = this.store.listSteps(run.id).filter((step) => step.kind === 'tool' && step.status === 'completed').map((step) => step.name);
@@ -584,9 +598,11 @@ export class Engine {
     for (const name of done) counts.set(name, (counts.get(name) ?? 0) + 1);
     const steps = [...counts.entries()].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(', ');
     const partial = (this.liveStreams.get(run.id)?.text ?? '').trim();
+    const slideFile = this.lastRunPublishedSlideFile(run.id);
     const content = [
       `⚠️ This reply stopped before finishing${model ? ` on ${model.name}` : ''}: ${message}`,
       steps ? `Finished before it stopped: ${steps}.` : 'No tool steps had finished yet.',
+      slideFile && !partial.includes(`[file:${slideFile}]`) ? `Saved presentation in Library: [file:${slideFile}]` : '',
       partial ? `Partial answer so far:\n${partial.slice(-1500)}` : '',
       'The chat history is kept. Send again to continue on the same model, or use /model to switch.',
     ].filter(Boolean).join('\n\n');
@@ -1504,6 +1520,10 @@ export class Engine {
         text += check.footer;
         this.store.addLog('warn', `Run ${run.id}: ${check.reason} Added a note to the reply.`, undefined, 'engine');
       }
+      const publishedSlide = this.lastRunPublishedSlideFile(run.id);
+      if (publishedSlide && !text.includes(`[file:${publishedSlide}]`)) {
+        text = `${text.trimEnd()}\n\n[file:${publishedSlide}]`;
+      }
       text = await this.polishHebrew(run, agent, model, text);
     }
     const elapsedSec = Math.max(0.1, (Date.now() - started) / 1000);
@@ -2167,7 +2187,7 @@ export class Engine {
       : '';
     const sharedRepoNote = compactCoding && chatWorkspaces.trim() ? '' : sharedRepoBrief(this.store);
     const citeHint = compactCoding && !hasKb
-      ? '\n\nTo deliver a created file to the user with a preview/download card, call share_file({ path }) and cite the returned [file:<id>] (do not start python http.server or give raw /workspaces paths).'
+      ? '\n\nTo deliver a workspace file you wrote with write_file/shell, call share_file({ path }) and cite the returned [file:<id>] (do not start python http.server or give raw /workspaces paths). Tools that ALREADY return [file:<id>] (make_slides, generate_image, fetch_image) publish straight to the chat Library — NEVER search disk with shell/find or call share_file for them; just include [file:<id>] directly in your reply.'
       : CITE_HINT;
     const fencedHint = compactCoding ? `\n\n${FENCED_EDIT_HINT}` : '';
     const todayIso = (run.startedAt || new Date().toISOString()).slice(0, 10);

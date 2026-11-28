@@ -296,6 +296,14 @@ export function shareFileTool(dataDir: () => string): Tool {
     approval: () => null,
     async execute(args, ctx) {
       const rawTarget = String(args.path || '').trim();
+      const idMatch = /^(?:\[?file:)?(file_[a-z0-9]+)\]?$/i.exec(rawTarget);
+      if (idMatch) {
+        const ownerId = ctx.agent.ownerId || OWNER_ID;
+        const existing = getFile(ctx.store, idMatch[1]!);
+        if (existing && (!existing.ownerId || existing.ownerId === ownerId || ownerId === OWNER_ID)) {
+          return `Already shared in the chat Library as [file:${existing.id}] ${existing.name} (${existing.size} bytes). Do NOT search the filesystem or rebuild it — simply include [file:${existing.id}] directly in your reply so the user gets the preview and download card.`;
+        }
+      }
       const wsBase = path.basename(path.resolve(ctx.workspace));
       const escapedWs = wsBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const containerPrefixRe = new RegExp(`^\\/?(?:workspaces\\/${escapedWs}|workspace)\\/`, 'i');
