@@ -633,7 +633,7 @@ export function DecisionTimeline({
           <span>
             {activeStep
               ? prefillPct != null
-                ? `${activeStep.name} · Prefill ${prefillPct}%${prefillEta ? ` · ${prefillEta}` : ''}`
+                ? `${activeStep.name} · Prefilling`
                 : prefillingNow && activeStep.id === activeModelStepId
                   ? `${activeStep.name} · Prefilling…`
                   : t('Running {0}…', [activeStep.name])
