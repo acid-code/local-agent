@@ -34,8 +34,9 @@ import {
   KbInputError, createCollection, deleteCollection, deleteDocument, embedRoleWarning, listDocuments, formatCitations, ingestBuffer, ingestFolder, kbUsage, listCollections, ollamaEmbedder, searchKnowledge,
 } from './kb.js';
 import {
-  deleteSkill, exportSkill, importSkill, listSkills, parseSkillMd, restoreSkillVersion, saveSkill, setSkillEnabled, skillFit, skillVersions,
+  deleteSkill, exportSkill, fetchSkillFromUrl, importSkill, listSkills, parseSkillMd, renderSkillMd, restoreSkillVersion, saveSkill, setSkillEnabled, skillFit, skillVersions, vetSkill,
 } from './skills.js';
+import { CURATED_SKILL_PACKS } from './gallery-skills.js';
 import {
   createTrigger, fireTrigger, getTrigger, githubSignatureOk, listTriggerEvents, listTriggers, secretEquals, triggerSecret, updateTrigger,
   type TriggerKind,
@@ -43,7 +44,7 @@ import {
 import { secret as randomSecret } from './util.js';
 import { RULE_FILE_CAP, RULE_TOTAL_CAP, disabledRules, discoverRules, setRuleEnabled } from './rules.js';
 import { GALLERY, gallerySystemPrompt, galleryList, installGallerySkills, type GalleryPersona } from './gallery.js';
-import { connectorStateFlag, BUILTIN_CONNECTORS, RECOMMENDED_CONNECTORS, recommendedSpec, connectorEnabled, connectorReport, connectorTools, recommendedConnected, setConnectorEnabled } from './connectors.js';
+import { connectorStateFlag, BUILTIN_CONNECTORS, RECOMMENDED_CONNECTORS, recommendedSpec, connectorEnabled, connectorReport, connectorTools, obscuraBinary, recommendedConnected, setConnectorEnabled } from './connectors.js';
 import { memoryFiles, rollbackRun, writeMemoryFile } from './learning.js';
 import { createWorkshop, getWorkshop, listWorkshops } from './workshops.js';
 import { ACCENT_DEFAULT, FACES, accentOk, avatarPath, saveAvatar } from './avatars.js';
@@ -206,6 +207,7 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
       personaAutoStart: z.boolean().optional(),
       compactCodingPrompt: z.boolean().optional(),
       autoDiagnostics: z.boolean().optional(),
+      browserEngine: z.enum(['auto', 'obscura', 'chromium']).optional(),
       sandbox: z.enum(['docker-or-host', 'docker-only', 'host']).optional(),
       maxSteps: z.number().int().min(1).max(100).optional(),
       outputReserveTokens: z.number().int().min(128).max(32000).optional(),
@@ -1770,7 +1772,11 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
     return { current: { ...current, loadedModels, flags, gtt, residentModels, workbench, browser } };
   });
   app.get('/api/workbench', async () => ({ workbench: engine.workbench ? await engine.workbench.status() : null }));
-  app.get('/api/browser', async () => ({ browser: engine.browser ? await engine.browser.status() : null }));
+  app.get('/api/browser', async () => ({
+    browser: engine.browser ? await engine.browser.status() : null,
+    browserEngine: store.getSettings().browserEngine ?? 'auto',
+    obscura: (() => { const bin = obscuraBinary(); return { available: Boolean(bin), binary: bin }; })(),
+  }));
   app.get('/api/vpn', async (req) => {
     if (accountOf(req).role !== 'owner') throw http(403, 'Only the owner can manage the VPN.');
     const check = (req.query as { check?: string }).check === '1';
@@ -2226,6 +2232,88 @@ function registerLibrary(app: FastifyInstance, ctx: Ctx, ocr: ReturnType<typeof 
   });
 
   app.get('/api/skills', async (req) => ({ skills: listSkills(store, (req.query as { agentId?: string }).agentId) }));
+  app.get('/api/skills/packs', async () => {
+    const installed = new Set(listSkills(store).map((s) => s.slug));
+    return {
+      packs: CURATED_SKILL_PACKS.map((pack) => ({
+        id: pack.id,
+        name: pack.name,
+        description: pack.description,
+        skills: pack.skills.map((s) => ({
+          slug: s.slug,
+          name: s.name,
+          description: s.description,
+          installed: installed.has(s.slug),
+        })),
+      })),
+    };
+  });
+  app.post('/api/skills/packs/install', async (req) => {
+    const body = parse(z.object({
+      packId: z.string().optional(),
+      slugs: z.array(z.string()).optional(),
+      installAll: z.boolean().optional(),
+      agentId: z.string().optional(),
+    }), req.body);
+    const chosenPacks = body.installAll
+      ? CURATED_SKILL_PACKS
+      : body.packId
+        ? CURATED_SKILL_PACKS.filter((p) => p.id === body.packId)
+        : CURATED_SKILL_PACKS;
+    if (body.packId && !chosenPacks.length) throw http(404, 'Skill pack not found.');
+    const wantedSlugs = body.slugs?.length ? new Set(body.slugs) : null;
+    const seen = new Set<string>();
+    const installed: ReturnType<typeof listSkills>[number][] = [];
+    for (const pack of chosenPacks) {
+      for (const item of pack.skills) {
+        if (seen.has(item.slug)) continue;
+        if (wantedSlugs && !wantedSlugs.has(item.slug)) continue;
+        seen.add(item.slug);
+        const saved = await saveSkill(store, config.dataDir, renderSkillMd(item), item.slug);
+        if (body.agentId) setSkillEnabled(store, body.agentId, saved.slug, true);
+        installed.push(saved);
+      }
+    }
+    store.addLog('info', `Installed ${installed.length} curated skill(s)${body.packId ? ` from pack ${body.packId}` : ''}.`, undefined, 'skills');
+    return { installed };
+  });
+  app.post('/api/skills/import-url', async (req) => {
+    const body = parse(z.object({
+      url: z.string().url(),
+      slug: z.string().optional(),
+      previewOnly: z.boolean().optional(),
+      acknowledgeRisk: z.boolean().optional(),
+      allowScripts: z.boolean().optional(),
+    }), req.body);
+    let fetched;
+    try {
+      fetched = await fetchSkillFromUrl(body.url, fetchImpl);
+    } catch (error) {
+      throw http(400, error instanceof Error ? error.message : String(error));
+    }
+    const parsed = parseSkillMd(fetched.skillMd);
+    const vetting = vetSkill({ skillMd: fetched.skillMd, files: fetched.files });
+    const targetSlug = body.slug || fetched.slug;
+    if (body.previewOnly) {
+      return {
+        preview: true,
+        slug: targetSlug,
+        name: parsed.name,
+        description: parsed.description,
+        sourceUrl: fetched.sourceUrl,
+        files: fetched.files.map((f) => f.path),
+        vetting,
+      };
+    }
+    if ((vetting.riskLevel === 'high' || vetting.riskLevel === 'critical') && !body.acknowledgeRisk) {
+      throw http(400, 'Skill vetting flagged high or critical risks. Review the findings and confirm installation to proceed.');
+    }
+    const strippedScripts = body.allowScripts ? [] : fetched.files.filter((f) => f.path.startsWith('scripts/')).map((f) => f.path);
+    const keptFiles = body.allowScripts ? fetched.files : fetched.files.filter((f) => !f.path.startsWith('scripts/'));
+    const skill = await importSkill(store, config.dataDir, { slug: targetSlug, skillMd: fetched.skillMd, files: keptFiles });
+    store.addLog('info', `Imported vetted skill ${skill.slug} from ${fetched.sourceUrl} (risk=${vetting.riskLevel}, score=${vetting.score}).`, undefined, 'skills');
+    return { skill, vetting, strippedScripts, sourceUrl: fetched.sourceUrl };
+  });
   app.post('/api/skills', async (req) => {
     const body = parse(z.object({ skillMd: z.string().min(1), slug: z.string().optional() }), req.body);
     return { skill: await saveSkill(store, config.dataDir, body.skillMd, body.slug) };

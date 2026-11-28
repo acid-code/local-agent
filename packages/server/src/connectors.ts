@@ -1,11 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isBlockedUrl } from '@local-agent/shared';
 import { OWNER_ID } from './accounts.js';
-import { isBrowserPolicyError, isPasswordAction, isPaymentAction, realBrowserEnabled, redactVaultValues, type BrowserAction } from './browser.js';
+import { isBrowserPolicyError, isPasswordAction, isPaymentAction, realBrowserEnabled, redactVaultValues, resolveRefSelector, type BrowserAction } from './browser.js';
 import type { Store } from './db.js';
 import { saveFile } from './files.js';
 import type { Tool, ToolContext } from './tools.js';
@@ -34,6 +35,61 @@ export function chromePath(): string | null {
   return null;
 }
 
+export function obscuraBinary(): string | null {
+  const configured = process.env.OBSCURA_BIN;
+  if (configured && fs.existsSync(configured)) return configured;
+  for (const candidate of ['/usr/local/bin/obscura', '/data/browser/bin/obscura']) if (fs.existsSync(candidate)) return candidate;
+  return null;
+}
+
+function availableRamBytes(): number {
+  try {
+    const raw = fs.readFileSync('/proc/meminfo', 'utf8');
+    const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(raw);
+    if (m) return Number(m[1]) * 1024;
+  } catch { /* non-linux or unreadable */ }
+  return os.freemem();
+}
+
+export interface BrowserEngineChoice {
+  primary: 'obscura' | 'chromium';
+  fallback: 'chromium' | null;
+  reason: string;
+}
+
+const DEFAULT_LOW_RAM_THRESHOLD_BYTES = 6 * 1024 ** 3;
+
+export function chooseBrowserEngine(opts: {
+  mode: 'auto' | 'obscura' | 'chromium';
+  hasObscura: boolean;
+  hasManagedChromium: boolean;
+  wantScreenshot: boolean;
+  hasActions: boolean;
+  freeRamBytes: number;
+  lowRamThresholdBytes?: number;
+}): BrowserEngineChoice {
+  if (opts.mode === 'obscura') return { primary: 'obscura', fallback: null, reason: 'explicit-obscura' };
+  if (opts.mode === 'chromium') return { primary: 'chromium', fallback: null, reason: 'explicit-chromium' };
+  if (!opts.hasObscura) return { primary: 'chromium', fallback: null, reason: 'obscura-unavailable' };
+  const threshold = opts.lowRamThresholdBytes ?? DEFAULT_LOW_RAM_THRESHOLD_BYTES;
+  if (opts.freeRamBytes < threshold) {
+    return { primary: 'obscura', fallback: opts.hasManagedChromium ? 'chromium' : null, reason: 'low-ram' };
+  }
+  if ((opts.wantScreenshot || opts.hasActions) && opts.hasManagedChromium) {
+    return { primary: 'chromium', fallback: null, reason: opts.wantScreenshot ? 'visual-screenshot' : 'interactive-live' };
+  }
+  return { primary: 'obscura', fallback: opts.hasManagedChromium ? 'chromium' : null, reason: 'fast-low-ram' };
+}
+
+const BOT_CHALLENGE_RE = /\b(?:just a moment|attention required|enable javascript and cookies|verify you are human|captcha)\b/i;
+
+export function shouldEscalateFromObscura(result: { text: string; title: string; loginDetected?: boolean }): string | null {
+  if (result.loginDetected) return 'login-field';
+  if (result.text.trim().length < 150) return 'thin-page';
+  if (BOT_CHALLENGE_RE.test(`${result.title}\n${result.text.slice(0, 600)}`)) return 'bot-challenge';
+  return null;
+}
+
 export const BUILTIN_CONNECTORS: BuiltinConnector[] = [
   { id: 'filesystem', name: 'Filesystem', mcpEquivalent: '@modelcontextprotocol/server-filesystem', description: 'Read, list and search files in the chat\'s workspaces only. Writes still ask first.', tools: ['list_dir', 'read_file', 'glob', 'grep'],
     async health(env) { try { fs.accessSync(env.dataDir, fs.constants.W_OK); return { status: 'healthy', detail: 'Scoped to attached workspaces.' }; } catch { return { status: 'degraded', detail: 'Data folder is not writable.' }; } } },
@@ -53,8 +109,14 @@ export const BUILTIN_CONNECTORS: BuiltinConnector[] = [
     } },
   { id: 'thinking', name: 'Sequential thinking', mcpEquivalent: '@modelcontextprotocol/server-sequential-thinking', description: 'Step-by-step reasoning scratchpad for hard problems: numbered thoughts, revisions, branches.', tools: ['think'],
     async health() { return { status: 'healthy', detail: 'In-process.' }; } },
-  { id: 'browser', name: 'Browser', mcpEquivalent: '@playwright/mcp', description: 'Render JavaScript-heavy public pages in a headless browser with a throwaway profile. Public URLs only.', tools: ['browse'],
-    async health() { const chrome = chromePath(); return { status: 'healthy', detail: chrome ? `Headless ${path.basename(chrome)}, throwaway profile.` : 'No Chrome found: plain fetch fallback.' }; } },
+  { id: 'browser', name: 'Browser', mcpEquivalent: '@playwright/mcp', description: 'Render JavaScript-heavy public pages in Obscura or Chromium with @e1/@e2 interactive refs. Public URLs only.', tools: ['browse'],
+    async health() {
+      const obs = obscuraBinary();
+      const chrome = chromePath();
+      if (obs && chrome) return { status: 'healthy', detail: `Obscura (${path.basename(obs)}) + Chromium (${path.basename(chrome)}) ready.` };
+      if (obs) return { status: 'healthy', detail: `Obscura (${path.basename(obs)}) ready.` };
+      return { status: 'healthy', detail: chrome ? `Headless ${path.basename(chrome)}, throwaway profile.` : 'No Chrome found: plain fetch fallback.' };
+    } },
   { id: 'sqlite', name: 'SQLite', mcpEquivalent: 'mcp-server-sqlite', description: 'Read-only SQL queries on .db/.sqlite files in the chat\'s workspaces.', tools: ['sqlite_query'],
     async health() { try { new DatabaseSync(':memory:').prepare('SELECT 1').get(); return { status: 'healthy', detail: 'node:sqlite, read-only.' }; } catch { return { status: 'degraded', detail: 'node:sqlite unavailable.' }; } } },
   { id: 'docker', name: 'Docker', mcpEquivalent: 'docker-mcp', ownerOnly: true, description: 'List and inspect containers; run and remove need approval. Owner only.', tools: ['docker_ps', 'docker_inspect', 'docker_run', 'docker_rm'],
@@ -220,6 +282,7 @@ interface BrowseAction {
   action?: string;
   url?: string;
   selector?: string;
+  ref?: string;
   text?: string;
   value?: string;
   key?: string;
@@ -245,13 +308,263 @@ function browserProfile(sessionKey: string) {
   return profile;
 }
 
+const PAGE_EXTRACT_EXPR = `(() => {
+  for (const prev of document.querySelectorAll('[data-la-ref]')) prev.removeAttribute('data-la-ref');
+  const seenLinks = new Set();
+  const elements = [];
+  let idx = 0;
+  for (const el of Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]'))) {
+    if (elements.length >= 35) break;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+    if (rect.width === 0 && rect.height === 0 && el.offsetParent === null) continue;
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') || '';
+    const hrefAttr = tag === 'a' ? el.href : '';
+    if (tag === 'a' && hrefAttr && /^https?:\\/\\//i.test(hrefAttr) && seenLinks.has(hrefAttr)) continue;
+    const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.value || '').replace(/\\s+/g, ' ').trim();
+    if (!label && tag === 'a') continue;
+    const ref = 'e' + (++idx);
+    el.setAttribute('data-la-ref', ref);
+    const kind = tag === 'a' || role === 'link' ? 'link' : tag === 'button' || role === 'button' ? 'button' : tag;
+    if (tag === 'a' && hrefAttr && /^https?:\\/\\//i.test(hrefAttr)) {
+      seenLinks.add(hrefAttr);
+      elements.push('[' + ref + '] ' + kind + ' "' + label.slice(0, 60) + '" -> ' + hrefAttr.slice(0, 180));
+    } else {
+      elements.push('[' + ref + '] ' + kind + (label ? ' "' + label.slice(0, 60) + '"' : ''));
+    }
+  }
+  return {
+    title: document.title || '',
+    href: location.href || '',
+    text: (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 10000),
+    elements,
+    loginDetected: Boolean(document.querySelector('input[type="password"]')),
+  };
+})()`;
+
+const STAMP_REFS_EXPR = `(() => {
+  for (const prev of document.querySelectorAll('[data-la-ref]')) prev.removeAttribute('data-la-ref');
+  let idx = 0;
+  for (const el of document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]')) {
+    if (idx >= 35) break;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+    if (rect.width === 0 && rect.height === 0 && el.offsetParent === null) continue;
+    el.setAttribute('data-la-ref', 'e' + (++idx));
+  }
+})()`;
+
+function pickFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on('error', reject);
+  });
+}
+
+interface CdpSnap { title: string; href: string; text: string; elements: string[]; log: string[]; png: Buffer | null; loginDetected?: boolean }
+
+/** Execute navigation, ref/selector actions, extraction, and optional screenshot over any CDP WebSocket. */
+async function driveCdpTarget(opts: {
+  wsUrl: string;
+  attachBrowserTarget?: boolean;
+  url: string;
+  actions: BrowseAction[];
+  wantScreenshot: boolean;
+  signal: AbortSignal;
+  allowPrivate?: boolean;
+}): Promise<CdpSnap> {
+  const ws = new WebSocket(opts.wsUrl);
+  await new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('CDP connect timeout')), 5000);
+    ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+    ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('CDP socket error')); }, { once: true });
+  });
+
+  let seq = 0;
+  const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+  ws.addEventListener('message', (ev) => {
+    try {
+      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
+      if (msg.id && pending.has(msg.id)) {
+        const p = pending.get(msg.id)!;
+        pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.error.message || 'CDP error'));
+        else p.resolve(msg.result || {});
+      }
+    } catch { /* ignore */ }
+  });
+  const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP ${method} timed out`)); }, 20_000);
+    pending.set(id, {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
+    const payload: Record<string, unknown> = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    ws.send(JSON.stringify(payload));
+  });
+
+  try {
+    let targetSessionId: string | undefined;
+    if (opts.attachBrowserTarget) {
+      const created = await send('Target.createTarget', { url: 'about:blank' });
+      const targetId = String(created.targetId || '');
+      if (!targetId) throw new Error('CDP Target.createTarget returned no targetId.');
+      const attached = await send('Target.attachToTarget', { targetId, flatten: true });
+      targetSessionId = String(attached.sessionId || '') || undefined;
+    }
+    const callPage = (method: string, params: Record<string, unknown> = {}) => send(method, params, targetSessionId);
+    const evalJs = async <T>(expression: string): Promise<T> => {
+      const res = await callPage('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+      return (res.result as { value?: T } | undefined)?.value as T;
+    };
+
+    await callPage('Page.enable');
+    await callPage('Runtime.enable');
+    await callPage('Page.navigate', { url: opts.url });
+    await new Promise((r) => setTimeout(r, 2500));
+    await evalJs(STAMP_REFS_EXPR).catch(() => undefined);
+
+    const log: string[] = [];
+    for (const rawAct of opts.actions.slice(0, 12)) {
+      if (opts.signal.aborted) throw new Error('Aborted.');
+      const act = { ...rawAct, type: actionKind(rawAct) };
+      const targetSel = resolveRefSelector(act.ref, act.selector);
+      if (act.type === 'navigate') {
+        const target = String(act.value || act.url || act.selector || opts.url);
+        if (!opts.allowPrivate) {
+          const blocked = isBlockedUrl(target);
+          if (blocked) throw new Error(blocked);
+        }
+        await callPage('Page.navigate', { url: target });
+        await new Promise((r) => setTimeout(r, 2500));
+        log.push(`navigated to ${target}`);
+      } else if (act.type === 'reload') {
+        await callPage('Page.reload');
+        await new Promise((r) => setTimeout(r, 2500));
+        log.push('reloaded the page');
+      } else if (act.type === 'back') {
+        await evalJs(`history.back()`);
+        await new Promise((r) => setTimeout(r, 2500));
+        log.push('navigated back');
+      } else if (act.type === 'wait') {
+        const ms = Math.min(8000, Math.max(200, Number(act.ms || 1000)));
+        await new Promise((r) => setTimeout(r, ms));
+        log.push(`waited ${ms}ms`);
+      } else if (act.type === 'scroll') {
+        const y = Number(act.y || 600);
+        await evalJs(`window.scrollBy(0, ${y})`);
+        await new Promise((r) => setTimeout(r, 400));
+        log.push(`scrolled ${y}px`);
+      } else if (act.type === 'click') {
+        const sel = JSON.stringify(targetSel);
+        const txt = JSON.stringify(act.text || '');
+        const ok = await evalJs<boolean>(`(() => {
+          const s = ${sel}, t = ${txt}.toLowerCase();
+          let el = s ? document.querySelector(s) : null;
+          if (!el && t) el = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"]')].find(e => (e.innerText || e.value || e.getAttribute('aria-label') || '').toLowerCase().includes(t));
+          if (!el) return false;
+          el.scrollIntoView({ block: 'center' });
+          el.click();
+          return true;
+        })()`);
+        await new Promise((r) => setTimeout(r, 1200));
+        log.push(ok ? `clicked ${act.ref || act.selector || act.text}` : `click target not found: ${act.ref || act.selector || act.text}`);
+      } else if (act.type === 'fill' || act.type === 'type') {
+        const sel = JSON.stringify(targetSel || 'input,textarea');
+        const val = JSON.stringify(act.value ?? act.text ?? '');
+        const ok = await evalJs<boolean>(`(() => {
+          const el = document.querySelector(${sel});
+          if (!el) return false;
+          el.focus();
+          const setter = Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value')?.set;
+          setter ? setter.call(el, ${val}) : (el.value = ${val});
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        })()`);
+        log.push(ok ? `filled ${act.ref || act.selector}` : `fill target not found: ${act.ref || act.selector}`);
+      } else if (act.type === 'select') {
+        const sel = JSON.stringify(targetSel || 'select');
+        const val = JSON.stringify(act.value ?? act.text ?? '');
+        const ok = await evalJs<boolean>(`(() => {
+          const el = document.querySelector(${sel});
+          if (!(el instanceof HTMLSelectElement)) return false;
+          el.value = ${val};
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        })()`);
+        log.push(ok ? `selected ${act.value} in ${act.ref || act.selector}` : `select target not found: ${act.ref || act.selector}`);
+      } else if (act.type === 'hover') {
+        const sel = JSON.stringify(targetSel);
+        const txt = JSON.stringify(act.text || '');
+        const ok = await evalJs<boolean>(`(() => {
+          const s = ${sel}, t = ${txt}.toLowerCase();
+          let el = s ? document.querySelector(s) : null;
+          if (!el && t) el = [...document.querySelectorAll('a,button,[role="button"]')].find(e => (e.innerText || e.getAttribute('aria-label') || '').toLowerCase().includes(t));
+          if (!el) return false;
+          el.scrollIntoView({ block: 'center' });
+          el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 10, clientY: 10 }));
+          el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+          return true;
+        })()`);
+        log.push(ok ? `hovered ${act.ref || act.selector || act.text}` : `hover target not found: ${act.ref || act.selector || act.text}`);
+      } else if (act.type === 'submit') {
+        const sel = JSON.stringify(targetSel || 'form');
+        const ok = await evalJs<boolean>(`(() => {
+          const el = document.querySelector(${sel});
+          if (!el) return false;
+          if (typeof el.requestSubmit === 'function') el.requestSubmit();
+          else el.submit();
+          return true;
+        })()`);
+        await new Promise((r) => setTimeout(r, 1800));
+        log.push(ok ? `submitted ${act.ref || act.selector}` : `form not found: ${act.ref || act.selector}`);
+      } else if (act.type === 'press') {
+        const key = String(act.key || 'Enter');
+        await callPage('Input.dispatchKeyEvent', { type: 'keyDown', key, text: key === 'Enter' ? '\r' : undefined });
+        await callPage('Input.dispatchKeyEvent', { type: 'keyUp', key });
+        await new Promise((r) => setTimeout(r, 1200));
+        log.push(`pressed ${key}`);
+      }
+      await evalJs(STAMP_REFS_EXPR).catch(() => undefined);
+    }
+
+    const snap = await evalJs<Omit<CdpSnap, 'log' | 'png'>>(PAGE_EXTRACT_EXPR);
+    let png: Buffer | null = null;
+    if (opts.wantScreenshot) {
+      const shot = await callPage('Page.captureScreenshot', { format: 'png' });
+      if (typeof shot.data === 'string' && shot.data) png = Buffer.from(shot.data, 'base64');
+    }
+    return { ...snap, log, png };
+  } finally {
+    try { ws.close(); } catch { /* ignore */ }
+  }
+}
+
 /** Minimal Chrome DevTools Protocol client over Node 22 built-in WebSocket (zero external deps). */
-async function runCdpSession(chrome: string, url: string, actions: BrowseAction[], wantScreenshot: boolean, signal: AbortSignal, sessionKey?: string) {
+async function runCdpSession(
+  chrome: string,
+  url: string,
+  actions: BrowseAction[],
+  wantScreenshot: boolean,
+  signal: AbortSignal,
+  sessionKey?: string,
+  opts?: { proxyUrl?: string; allowPrivate?: boolean },
+): Promise<CdpSnap> {
   const profile = sessionKey ? browserProfile(sessionKey) : fs.mkdtempSync(path.join(os.tmpdir(), 'la-cdp-'));
-  const port = 9222 + Math.floor(Math.random() * 1000);
+  const port = await pickFreePort();
   const flags = [
     '--headless=new', '--disable-gpu', '--disable-extensions', '--no-first-run', '--disable-sync', '--mute-audio',
-    '--window-size=1280,900', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, 'about:blank',
+    '--window-size=1280,900', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`,
+    ...(opts?.proxyUrl ? [`--proxy-server=${opts.proxyUrl}`] : []),
+    'about:blank',
   ];
   if (process.getuid?.() === 0) flags.unshift('--no-sandbox');
   const child = spawn(chrome, flags, { stdio: ['ignore', 'ignore', 'ignore'] });
@@ -272,194 +585,151 @@ async function runCdpSession(chrome: string, url: string, actions: BrowseAction[
       await new Promise((r) => setTimeout(r, 200));
     }
     if (!wsUrl) throw new Error('Headless Chromium did not open a debugging socket.');
-
-    const ws = new WebSocket(wsUrl);
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('CDP connect timeout')), 5000);
-      ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
-      ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('CDP socket error')); }, { once: true });
-    });
-
-    let seq = 0;
-    const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
-    ws.addEventListener('message', (ev) => {
-      try {
-        const msg = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
-        if (msg.id && pending.has(msg.id)) {
-          const p = pending.get(msg.id)!;
-          pending.delete(msg.id);
-          if (msg.error) p.reject(new Error(msg.error.message || 'CDP error'));
-          else p.resolve(msg.result || {});
-        }
-      } catch { /* ignore */ }
-    });
-    const send = (method: string, params: Record<string, unknown> = {}) => new Promise<Record<string, unknown>>((resolve, reject) => {
-      const id = ++seq;
-      const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP ${method} timed out`)); }, 20_000);
-      pending.set(id, {
-        resolve: (v) => { clearTimeout(timer); resolve(v); },
-        reject: (e) => { clearTimeout(timer); reject(e); },
-      });
-      ws.send(JSON.stringify({ id, method, params }));
-    });
-    const evalJs = async <T>(expression: string): Promise<T> => {
-      const res = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-      return (res.result as { value?: T } | undefined)?.value as T;
-    };
-
-    try {
-      await send('Page.enable');
-      await send('Runtime.enable');
-      await send('Page.navigate', { url });
-      await new Promise((r) => setTimeout(r, 2500));
-
-      const log: string[] = [];
-      for (const rawAct of actions.slice(0, 12)) {
-        if (signal.aborted) throw new Error('Aborted.');
-        const act = { ...rawAct, type: actionKind(rawAct) };
-        if (act.type === 'navigate') {
-          const target = String(act.value || act.selector || url);
-          const blocked = isBlockedUrl(target);
-          if (blocked) throw new Error(blocked);
-          await send('Page.navigate', { url: target });
-          await new Promise((r) => setTimeout(r, 2500));
-          log.push(`navigated to ${target}`);
-        } else if (act.type === 'reload') {
-          await send('Page.reload');
-          await new Promise((r) => setTimeout(r, 2500));
-          log.push('reloaded the page');
-        } else if (act.type === 'back') {
-          await evalJs(`history.back()`);
-          await new Promise((r) => setTimeout(r, 2500));
-          log.push('navigated back');
-        } else if (act.type === 'wait') {
-          const ms = Math.min(8000, Math.max(200, Number(act.ms || 1000)));
-          await new Promise((r) => setTimeout(r, ms));
-          log.push(`waited ${ms}ms`);
-        } else if (act.type === 'scroll') {
-          const y = Number(act.y || 600);
-          await evalJs(`window.scrollBy(0, ${y})`);
-          await new Promise((r) => setTimeout(r, 400));
-          log.push(`scrolled ${y}px`);
-        } else if (act.type === 'click') {
-          const sel = JSON.stringify(act.selector || '');
-          const txt = JSON.stringify(act.text || '');
-          const ok = await evalJs<boolean>(`(() => {
-            const s = ${sel}, t = ${txt}.toLowerCase();
-            let el = s ? document.querySelector(s) : null;
-            if (!el && t) el = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"]')].find(e => (e.innerText || e.value || e.getAttribute('aria-label') || '').toLowerCase().includes(t));
-            if (!el) return false;
-            el.scrollIntoView({ block: 'center' });
-            el.click();
-            return true;
-          })()`);
-          await new Promise((r) => setTimeout(r, 1200));
-          log.push(ok ? `clicked ${act.selector || act.text}` : `click target not found: ${act.selector || act.text}`);
-        } else if (act.type === 'fill') {
-          const sel = JSON.stringify(act.selector || 'input,textarea');
-          const val = JSON.stringify(act.value ?? '');
-          const ok = await evalJs<boolean>(`(() => {
-            const el = document.querySelector(${sel});
-            if (!el) return false;
-            el.focus();
-            const setter = Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value')?.set;
-            setter ? setter.call(el, ${val}) : (el.value = ${val});
-            el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            return true;
-          })()`);
-          log.push(ok ? `filled ${act.selector}` : `fill target not found: ${act.selector}`);
-        } else if (act.type === 'select') {
-          const sel = JSON.stringify(act.selector || 'select');
-          const val = JSON.stringify(act.value ?? '');
-          const ok = await evalJs<boolean>(`(() => {
-            const el = document.querySelector(${sel});
-            if (!(el instanceof HTMLSelectElement)) return false;
-            el.value = ${val};
-            el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            return true;
-          })()`);
-          log.push(ok ? `selected ${act.value} in ${act.selector}` : `select target not found: ${act.selector}`);
-        } else if (act.type === 'hover') {
-          const sel = JSON.stringify(act.selector || '');
-          const txt = JSON.stringify(act.text || '');
-          const ok = await evalJs<boolean>(`(() => {
-            const s = ${sel}, t = ${txt}.toLowerCase();
-            let el = s ? document.querySelector(s) : null;
-            if (!el && t) el = [...document.querySelectorAll('a,button,[role="button"]')].find(e => (e.innerText || e.getAttribute('aria-label') || '').toLowerCase().includes(t));
-            if (!el) return false;
-            el.scrollIntoView({ block: 'center' });
-            el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 10, clientY: 10 }));
-            el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-            return true;
-          })()`);
-          log.push(ok ? `hovered ${act.selector || act.text}` : `hover target not found: ${act.selector || act.text}`);
-        } else if (act.type === 'submit') {
-          const sel = JSON.stringify(act.selector || 'form');
-          const ok = await evalJs<boolean>(`(() => {
-            const el = document.querySelector(${sel});
-            if (!el) return false;
-            if (typeof el.requestSubmit === 'function') el.requestSubmit();
-            else el.submit();
-            return true;
-          })()`);
-          await new Promise((r) => setTimeout(r, 1800));
-          log.push(ok ? `submitted ${act.selector}` : `form not found: ${act.selector}`);
-        } else if (act.type === 'press') {
-          const key = String(act.key || 'Enter');
-          await send('Input.dispatchKeyEvent', { type: 'keyDown', key, text: key === 'Enter' ? '\r' : undefined });
-          await send('Input.dispatchKeyEvent', { type: 'keyUp', key });
-          await new Promise((r) => setTimeout(r, 1200));
-          log.push(`pressed ${key}`);
-        }
-      }
-
-      const snap = await evalJs<{ title: string; href: string; text: string; elements: string[] }>(`(() => {
-        const els = [...document.querySelectorAll('a[href],button,input,textarea,select,[role="button"]')]
-          .filter(e => e.offsetParent !== null)
-          .slice(0, 30)
-          .map(e => {
-            const tag = e.tagName.toLowerCase();
-            const id = e.id ? '#' + e.id : '';
-            const name = e.getAttribute('name') ? '[name="' + e.getAttribute('name') + '"]' : '';
-            const label = (e.innerText || e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.value || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
-            return tag + (id || name) + (label ? ' — ' + label : '');
-          });
-        return {
-          title: document.title || '',
-          href: location.href || '',
-          text: (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 10000),
-          elements: els,
-        };
-      })()`);
-
-      let png: Buffer | null = null;
-      if (wantScreenshot) {
-        const shot = await send('Page.captureScreenshot', { format: 'png' });
-        if (typeof shot.data === 'string' && shot.data) png = Buffer.from(shot.data, 'base64');
-      }
-      return { ...snap, log, png };
-    } finally {
-      try { ws.close(); } catch { /* ignore */ }
-    }
+    return await driveCdpTarget({ wsUrl, url, actions, wantScreenshot, signal, allowPrivate: opts?.allowPrivate });
   } finally {
     killChild();
     if (!sessionKey) fs.rmSync(profile, { recursive: true, force: true });
   }
 }
 
-/** Headless Chromium with throwaway profile: renders JS pages, captures screenshots ([file:<id>]), and executes interactive actions (click, fill, press, scroll). */
+/** Run lightweight Obscura fetch (~30-35 MB RAM) with JS rendering, stealth transport, optional proxy, and @eN extraction. */
+export async function runObscuraFetch(
+  bin: string,
+  url: string,
+  opts: { wantScreenshot?: boolean; proxyUrl?: string; allowPrivate?: boolean; signal: AbortSignal },
+): Promise<CdpSnap> {
+  const shotPath = opts.wantScreenshot ? path.join(os.tmpdir(), `la-obs-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.png`) : null;
+  const evalCode = `JSON.stringify(${PAGE_EXTRACT_EXPR})`;
+  const args = [
+    ...(opts.proxyUrl ? ['--proxy', opts.proxyUrl] : []),
+    'fetch',
+    url,
+    '--wait-until',
+    'networkidle0',
+    '--timeout',
+    '18',
+    ...(opts.allowPrivate ? ['--allow-private-network'] : []),
+    ...(shotPath ? ['-s', shotPath] : []),
+    '--eval',
+    evalCode,
+  ];
+  try {
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        opts.signal.removeEventListener('abort', onAbort);
+        fn();
+      };
+      const kill = () => { try { child.kill('SIGKILL'); } catch { /* ignore */ } };
+      const onAbort = () => { kill(); done(() => reject(new Error('Aborted.'))); };
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => { kill(); done(() => reject(new Error('Obscura fetch timed out.'))); }, 25_000);
+      child.stdout.on('data', (d) => { out += String(d); });
+      child.stderr.on('data', (d) => { err += String(d); });
+      child.on('error', (e) => done(() => reject(e)));
+      child.on('close', (code) => {
+        done(() => {
+          if (code !== 0) reject(new Error(err.trim() || `Obscura exited with code ${code}`));
+          else resolve(out.trim());
+        });
+      });
+    });
+
+    let parsed: Partial<CdpSnap> = {};
+    try {
+      const direct = JSON.parse(stdout);
+      parsed = typeof direct === 'string' ? JSON.parse(direct) : direct;
+    } catch {
+      const line = stdout.split('\n').reverse().find((l) => l.trim().startsWith('{'));
+      if (line) parsed = JSON.parse(line);
+      else parsed = { title: '', href: url, text: stdout.slice(0, 10000), elements: [], loginDetected: false };
+    }
+    let png: Buffer | null = null;
+    if (shotPath && fs.existsSync(shotPath)) {
+      png = fs.readFileSync(shotPath);
+    }
+    return {
+      title: String(parsed.title || ''),
+      href: String(parsed.href || url),
+      text: String(parsed.text || ''),
+      elements: Array.isArray(parsed.elements) ? parsed.elements.map(String) : [],
+      log: [],
+      png,
+      loginDetected: Boolean(parsed.loginDetected),
+    };
+  } finally {
+    if (shotPath) fs.rmSync(shotPath, { force: true });
+  }
+}
+
+/** Run interactive CDP session over Obscura (`obscura serve --stealth`) when actions are requested on Obscura. */
+async function runObscuraCdpSession(
+  bin: string,
+  url: string,
+  actions: BrowseAction[],
+  wantScreenshot: boolean,
+  signal: AbortSignal,
+  opts?: { proxyUrl?: string; allowPrivate?: boolean },
+): Promise<CdpSnap> {
+  const port = await pickFreePort();
+  const args = [
+    ...(opts?.proxyUrl ? ['--proxy', opts.proxyUrl] : []),
+    'serve',
+    '--port',
+    String(port),
+    '--stealth',
+    ...(opts?.allowPrivate ? ['--allow-private-network'] : []),
+  ];
+  const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'ignore'] });
+  const killChild = () => { try { child.kill('SIGKILL'); } catch { /* ignore */ } };
+  signal.addEventListener('abort', killChild, { once: true });
+  try {
+    let browserWs = '';
+    for (let i = 0; i < 30; i += 1) {
+      if (signal.aborted) throw new Error('Aborted.');
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) });
+        if (res.ok) {
+          const info = await res.json() as { webSocketDebuggerUrl?: string };
+          browserWs = info.webSocketDebuggerUrl || `ws://127.0.0.1:${port}/devtools/browser`;
+          break;
+        }
+      } catch { /* starting */ }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (!browserWs) browserWs = `ws://127.0.0.1:${port}/devtools/browser`;
+    return await driveCdpTarget({
+      wsUrl: browserWs,
+      attachBrowserTarget: true,
+      url,
+      actions,
+      wantScreenshot,
+      signal,
+      allowPrivate: opts?.allowPrivate,
+    });
+  } finally {
+    killChild();
+  }
+}
+
+/** Headless Chromium / Obscura hybrid browser: renders JS pages, captures screenshots ([file:<id>]), uses @e1/@e2 refs, and executes interactive actions. */
 export function browseTool(): Tool {
   return {
     name: 'browse',
-    description: 'Open and surf a public web page in the live browser (visible in Live Computer). Preferred over web_fetch for websites, stores (AliExpress, Amazon, etc.), prices, product listings, JS apps, or interactive pages. Supports click/fill/select/hover/press/scroll/wait and screenshots ([file:<id>]). Keeps cookies 30m.',
+    description: 'Open and surf a public web page in the live browser (Obscura fast/low-RAM + Chromium Live Computer fallback). Preferred over web_fetch for websites, stores (AliExpress, Amazon, etc.), prices, product listings, JS apps, or interactive pages. Returns compact interactive refs ([e1], [e2]...) usable via ref: "e3" or selector: "@e3". Supports click/fill/select/hover/press/scroll/wait and screenshots ([file:<id>]).',
     parameters: obj({
       url: { type: 'string', description: 'Public http(s) URL to open.' },
       screenshot: { type: 'boolean', description: 'Optional (default false). Set true only when you need a PNG screenshot ([file:<id>]) to inspect visuals/layout with understand_image.' },
+      use_vpn: { type: 'boolean', description: 'Optional. Set true ONLY when a website is geo-blocked or explicitly requires the configured VPN.' },
       actions: {
         type: 'array',
-        description: 'Actions: navigate/reload/back/click/fill/select/hover/press/scroll/submit/wait (selector, text, value, key, y, ms).',
+        description: 'Actions: navigate/reload/back/click/fill/select/hover/press/scroll/submit/wait (ref e.g. "e3", selector e.g. "@e3" or CSS, text, value, key, y, ms).',
         items: { type: 'object' },
       },
     }, ['url']),
@@ -478,80 +748,35 @@ export function browseTool(): Tool {
     async execute(args, ctx) {
       if (ctx.agent.ownerId !== OWNER_ID) throw new Error('The browser is only available to the owner.');
       const url = String(args.url || '');
+      const allowPrivate = process.env.LA_BROWSER_ALLOW_PRIVATE === '1';
       const blocked = isBlockedUrl(url);
-      if (blocked && process.env.LA_BROWSER_ALLOW_PRIVATE !== '1') throw new Error(blocked);
+      if (blocked && !allowPrivate) throw new Error(blocked);
       const actions = Array.isArray(args.actions) ? (args.actions as BrowseAction[]) : [];
       for (const action of actions) {
         if (isPasswordAction(action as unknown as BrowserAction)) {
           throw new Error('Refused: the agent never types passwords. Ask the owner to take over to sign in, or use request_secret.');
         }
       }
+      let proxyUrl: string | undefined;
+      if (args.use_vpn === true) {
+        if (!ctx.vpn?.isConfigured()) {
+          throw new Error('VPN is not configured. Open Settings -> Agent VPN to save a WireGuard or HTTP proxy config first.');
+        }
+        let resolved = await ctx.vpn.proxyUrlFor('server');
+        if (!resolved) {
+          await ctx.vpn.connectSaved();
+          resolved = await ctx.vpn.proxyUrlFor('server');
+        }
+        if (!resolved) throw new Error('VPN proxy could not be started.');
+        proxyUrl = resolved;
+      }
+
       const wantShot = Boolean(args.screenshot) || actions.length > 0;
       const vaultValues = Object.values(ctx.secretEnv?.() ?? {});
-      const actionLabels = actions.map((a) => `${actionKind(a)}${a.selector ? ` ${a.selector}` : a.url ? ` ${a.url}` : ''}`.trim());
+      const actionLabels = actions.map((a) => `${actionKind(a)}${a.ref ? ` ${a.ref}` : a.selector ? ` ${a.selector}` : a.url ? ` ${a.url}` : ''}`.trim());
       const stepId = ctx.computer?.recordBrowseStart({ runId: ctx.runId ?? null, persona: ctx.agent.name, url, actions: actionLabels });
 
-      try {
-        if (ctx.browser && realBrowserEnabled() && ctx.docker.available()) {
-          try {
-            ctx.computer?.notifyBrowserActive(ctx.runId ?? null, ctx.agent.name, url);
-            const result = await ctx.browser.browse({
-              personaSlug: ctx.agent.slug || ctx.agent.id,
-              runId: ctx.runId,
-              url,
-              actions: actions as unknown as BrowserAction[],
-              screenshot: wantShot,
-              signal: ctx.signal,
-              vaultValues,
-            });
-            let fileRef = '';
-            if (result.png && ctx.libraryDir) {
-              const host = (() => { try { return new URL(result.href || url).hostname.replace(/[^a-z0-9.-]+/gi, '_'); } catch { return 'page'; } })();
-              const saved = saveFile(ctx.store, ctx.libraryDir, {
-                name: `page-${host}-${Date.now().toString(36)}.png`,
-                bytes: result.png,
-                sessionId: ctx.sessionId ?? null,
-                agentId: ctx.agent.id,
-                source: 'agent',
-                mime: 'image/png',
-                ownerId: ctx.agent.ownerId || 'owner',
-              });
-              fileRef = `Screenshot saved: [file:${saved.id}] (call understand_image with file_id="${saved.id}" to inspect its visual look, layout, and colors).\n`;
-            }
-            ctx.computer?.recordScreen({
-              png: result.png,
-              url: result.href || url,
-              title: result.title || '',
-              persona: ctx.agent.name,
-              runId: ctx.runId ?? null,
-            });
-            ctx.computer?.finishBrowseStep(stepId, {
-              status: 'completed',
-              url: result.href || url,
-              title: result.title || '',
-              actions: result.log.length ? result.log : actionLabels,
-            });
-            const actionSummary = result.log.length ? `Actions: ${result.log.join(' → ')}\n` : '';
-            if (result.loginDetected && ctx.computer && ctx.runId) {
-              await ctx.computer.pauseForLogin(ctx.runId, ctx.agent.name, result.href || url, ctx.signal);
-            }
-            const loginHint = result.loginDetected ? '\n[Note: a password field is on this page. Owner took over to sign in and returned control.]' : '';
-            const links = result.elements.length ? `\n\nLinks:\n${result.elements.slice(0, 20).map((e) => `- ${e}`).join('\n')}` : '';
-            return `Title: ${result.title || '(untitled)'}\nURL: ${result.href || url}\n${fileRef}${actionSummary}\n${result.text || '(empty page)'}${links}${loginHint}`;
-          } catch (error) {
-            if (isBrowserPolicyError(error)) throw error;
-            const msg = ((error as Error).message || String(error)).replace(/\s+/g, ' ').slice(0, 600);
-            ctx.store.addLog('warn', `Managed browser unavailable, falling back to headless: ${msg}`, undefined, 'browser');
-          }
-        }
-
-        const chrome = chromePath();
-        if (!chrome) {
-          const text = redactVaultValues(await fetchPublicText(url, ctx.fetchImpl, ctx.signal), vaultValues);
-          ctx.computer?.finishBrowseStep(stepId, { status: 'completed', url, title: '', actions: actionLabels });
-          return `(no browser installed; plain fetch)\n${text}`;
-        }
-        const result = await runCdpSession(chrome, url, actions, wantShot, ctx.signal, ctx.sessionId || ctx.agent.id);
+      const finishBrowse = async (result: CdpSnap, engineTag: 'obscura' | 'chromium', allowLoginPause: boolean) => {
         let fileRef = '';
         if (result.png && ctx.libraryDir) {
           const host = (() => { try { return new URL(result.href || url).hostname.replace(/[^a-z0-9.-]+/gi, '_'); } catch { return 'page'; } })();
@@ -579,9 +804,93 @@ export function browseTool(): Tool {
           title: result.title || '',
           actions: result.log.length ? result.log : actionLabels,
         });
+        if (allowLoginPause && result.loginDetected && ctx.computer && ctx.runId) {
+          await ctx.computer.pauseForLogin(ctx.runId, ctx.agent.name, result.href || url, ctx.signal);
+        }
         const actionSummary = result.log.length ? `Actions: ${result.log.join(' → ')}\n` : '';
-        const controls = result.elements.length ? `\nInteractive elements:\n${result.elements.join('\n')}` : '';
-        return redactVaultValues(`Title: ${result.title || '(untitled)'}\nURL: ${result.href || url}\n${fileRef}${actionSummary}\n${result.text || '(empty page)'}${controls}`, vaultValues);
+        const loginHint = allowLoginPause && result.loginDetected
+          ? '\n[Note: a password field is on this page. Owner took over to sign in and returned control.]'
+          : '';
+        const controls = result.elements.length ? `\n\nInteractive elements:\n${result.elements.slice(0, 30).map((e) => `- ${e}`).join('\n')}` : '';
+        return redactVaultValues(
+          `Title: ${result.title || '(untitled)'}\nURL: ${result.href || url} [engine: ${engineTag}${proxyUrl ? ', vpn' : ''}]\n${fileRef}${actionSummary}\n${result.text || '(empty page)'}${controls}${loginHint}`,
+          vaultValues,
+        );
+      };
+
+      const runChromiumPath = async (): Promise<string> => {
+        if (!proxyUrl && ctx.browser && realBrowserEnabled() && ctx.docker.available()) {
+          try {
+            ctx.computer?.notifyBrowserActive(ctx.runId ?? null, ctx.agent.name, url);
+            const result = await ctx.browser.browse({
+              personaSlug: ctx.agent.slug || ctx.agent.id,
+              runId: ctx.runId,
+              url,
+              actions: actions as unknown as BrowserAction[],
+              screenshot: wantShot,
+              signal: ctx.signal,
+              vaultValues,
+              allowPrivate,
+            });
+            return await finishBrowse(result, 'chromium', true);
+          } catch (error) {
+            if (isBrowserPolicyError(error)) throw error;
+            const msg = ((error as Error).message || String(error)).replace(/\s+/g, ' ').slice(0, 600);
+            ctx.store.addLog('warn', `Managed browser unavailable, falling back to headless: ${msg}`, undefined, 'browser');
+          }
+        }
+        const chrome = chromePath();
+        if (!chrome) {
+          if (proxyUrl) throw new Error('Headless Chromium is not installed to route browse with use_vpn=true.');
+          const text = redactVaultValues(await fetchPublicText(url, ctx.fetchImpl, ctx.signal), vaultValues);
+          ctx.computer?.finishBrowseStep(stepId, { status: 'completed', url, title: '', actions: actionLabels });
+          return `(no browser installed; plain fetch)\n${text}`;
+        }
+        const result = await runCdpSession(chrome, url, actions, wantShot, ctx.signal, ctx.sessionId || ctx.agent.id, { proxyUrl, allowPrivate });
+        return await finishBrowse(result, 'chromium', false);
+      };
+
+      try {
+        const obsBin = obscuraBinary();
+        const mode = ctx.store.getSettings().browserEngine ?? 'auto';
+        const hasManagedChromium = Boolean(ctx.browser && realBrowserEnabled() && ctx.docker.available() && !proxyUrl);
+        if (mode === 'obscura' && !obsBin) {
+          throw new Error('Browser engine is set to Obscura, but the obscura binary is not installed.');
+        }
+
+        const choice = chooseBrowserEngine({
+          mode,
+          hasObscura: Boolean(obsBin),
+          hasManagedChromium: hasManagedChromium || Boolean(chromePath()),
+          wantScreenshot: Boolean(args.screenshot),
+          hasActions: actions.length > 0,
+          freeRamBytes: availableRamBytes(),
+        });
+
+        if (choice.primary === 'obscura' && obsBin) {
+          try {
+            const obsRes = actions.length === 0
+              ? await runObscuraFetch(obsBin, url, { wantScreenshot: wantShot, proxyUrl, allowPrivate, signal: ctx.signal })
+              : await runObscuraCdpSession(obsBin, url, actions, wantShot, ctx.signal, { proxyUrl, allowPrivate });
+            const escalateReason = shouldEscalateFromObscura(obsRes);
+            if (escalateReason && choice.fallback === 'chromium') {
+              ctx.store.addLog('info', `Obscura escalating to Chromium for ${url} (${escalateReason}).`, undefined, 'browser');
+              return await runChromiumPath();
+            }
+            ctx.store.addLog('info', `Browsed ${url} with Obscura (${choice.reason}${proxyUrl ? ', vpn' : ''}).`, undefined, 'browser');
+            return await finishBrowse(obsRes, 'obscura', false);
+          } catch (obsErr) {
+            if (isBrowserPolicyError(obsErr)) throw obsErr;
+            const msg = ((obsErr as Error).message || String(obsErr)).replace(/\s+/g, ' ').slice(0, 300);
+            if (choice.fallback === 'chromium' || (mode === 'auto' && chromePath())) {
+              ctx.store.addLog('warn', `Obscura failed (${msg}), falling back to Chromium.`, undefined, 'browser');
+              return await runChromiumPath();
+            }
+            throw obsErr;
+          }
+        }
+
+        return await runChromiumPath();
       } catch (error) {
         ctx.computer?.finishBrowseStep(stepId, { status: 'failed', error: (error as Error).message });
         throw error;

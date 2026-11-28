@@ -2856,7 +2856,7 @@ export class Engine {
       return true;
     }).map((tool) => {
       const merged = mergeToolParameters(tool.name, tool.parameters);
-      if (tool.name === 'shell' && !vpnConfigured) {
+      if ((tool.name === 'shell' || tool.name === 'browse') && !vpnConfigured) {
         const props = { ...((merged.properties as Record<string, unknown> | undefined) ?? {}) };
         delete props.use_vpn;
         return { ...tool, parameters: { ...merged, properties: props } };

@@ -19,7 +19,7 @@ import { UpdatesBlock } from '../components/Updates';
 interface Secret { id: string; name: string; handle: string; scope: string; revokedAt: string | null }
 interface Audit { id: number; action: string; actor: string; createdAt: string }
 interface SecretRequest { id: string; name: string; reason: string; status: string; createdAt: string }
-interface SettingsShape { codeApproval: string; geminiTier: string; sandbox: string; autoResume: boolean; personaAutoStart?: boolean; approvalForDestructive: boolean; approvalMode?: string; readOnly?: boolean; dailyTokenLimit?: number | null; killSwitch?: boolean; searxngUrl?: string }
+interface SettingsShape { codeApproval: string; geminiTier: string; sandbox: string; autoResume: boolean; personaAutoStart?: boolean; approvalForDestructive: boolean; approvalMode?: string; readOnly?: boolean; dailyTokenLimit?: number | null; killSwitch?: boolean; searxngUrl?: string; browserEngine?: 'auto' | 'obscura' | 'chromium' }
 interface ProviderItem { id: string; kind: string; name: string; baseUrl: string | null; enabled: boolean }
 interface ModelItem { id: string; name: string; apiName: string; local: boolean; enabled: boolean; providerId: string; parameterSize?: string | null; practicalBudget?: number }
 interface AutoRoleRow { role: string; wanted: string; modelName?: string; providerName?: string; fallback: boolean; available: boolean; note: string }
@@ -201,6 +201,7 @@ function SystemBlock({ owner, settings, patchSettings }: { owner: boolean; setti
   const [vpnConf, setVpnConf] = useState('');
   const [vpnProxyUrl, setVpnProxyUrl] = useState('');
   const [vpnBusy, setVpnBusy] = useState(false);
+  const [obscuraInfo, setObscuraInfo] = useState<{ available: boolean; binary: string | null } | null>(null);
 
   const loadVpn = (check = false) => {
     if (!owner) return;
@@ -229,7 +230,12 @@ function SystemBlock({ owner, settings, patchSettings }: { owner: boolean; setti
   useEffect(() => {
     loadModels();
     loadVpn(false);
-    if (owner) void api<{ version: string; commit: string | null; backupsCount: number; inDocker: boolean }>('/api/system/update-status').then(setSysInfo).catch(() => undefined);
+    if (owner) {
+      void api<{ version: string; commit: string | null; backupsCount: number; inDocker: boolean }>('/api/system/update-status').then(setSysInfo).catch(() => undefined);
+      void api<{ obscura?: { available: boolean; binary: string | null } }>('/api/browser').then((d) => {
+        if (d.obscura) setObscuraInfo(d.obscura);
+      }).catch(() => undefined);
+    }
   }, [owner]);
 
   const count = usable.models.local.length + usable.models.cloud.filter((m) => !m.disabled).length;
@@ -354,6 +360,26 @@ function SystemBlock({ owner, settings, patchSettings }: { owner: boolean; setti
 
       <ImageRole />
 
+      {owner && settings && patchSettings && (
+        <div className="card" id="browser-engine">
+          <div className="card-head">
+            <h3><Globe size={15} aria-hidden />{' '}{tr('Browser engine')}</h3>
+            {obscuraInfo && (
+              <span className={`badge ${obscuraInfo.available ? 'ok' : 'warn'}`}>
+                {obscuraInfo.available ? tr('Obscura ready') : tr('Obscura unavailable — using Chromium')}
+              </span>
+            )}
+          </div>
+          <label className="field settings-line"><span>{tr('Browser engine')}</span>
+            <select value={settings.browserEngine ?? 'auto'} onChange={(event) => void patchSettings({ browserEngine: event.target.value })}>
+              <option value="auto">{tr('Auto (Obscura fast / RAM-aware, Chromium fallback)')}</option>
+              <option value="obscura">{tr('Obscura (fast, ~35 MB RAM)')}</option>
+              <option value="chromium">{tr('Chromium (full visual & Live Computer)')}</option>
+            </select>
+          </label>
+        </div>
+      )}
+
       {owner && (
         <div className="card" id="vpn">
           <div className="card-head">
@@ -366,7 +392,7 @@ function SystemBlock({ owner, settings, patchSettings }: { owner: boolean; setti
               </span>
             )}
           </div>
-          <p className="faint">{tr('Runs in an isolated sidecar (la-vpn). Only the vpn tool and shell commands with use_vpn=true route through it — local models, SearXNG, and LAN access stay untouched.')}</p>
+          <p className="faint">{tr('Runs in an isolated sidecar (la-vpn). Only the vpn tool and shell/browse calls with use_vpn=true route through it — local models, SearXNG, and LAN access stay untouched.')}</p>
           <div className="row" style={{ marginBottom: 8 }}>
             <button type="button" className={vpnMode === 'wireguard' ? 'btn small primary' : 'btn small ghost'} onClick={() => setVpnMode('wireguard')}>{tr('WireGuard .conf')}</button>
             <button type="button" className={vpnMode === 'proxy' ? 'btn small primary' : 'btn small ghost'} onClick={() => setVpnMode('proxy')}>{tr('HTTP Proxy URL')}</button>

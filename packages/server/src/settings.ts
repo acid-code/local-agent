@@ -54,6 +54,8 @@ export interface Settings {
   compactCodingPrompt?: boolean;
   /** Run automatic syntax/type checks after write_file, create_file, and apply_patch. Default true. */
   autoDiagnostics?: boolean;
+  /** Browser backend selection: auto (Obscura fast / RAM-aware with Chromium fallback), obscura, or chromium. */
+  browserEngine?: 'auto' | 'obscura' | 'chromium';
 }
 
 export interface ImageGenSettings {
@@ -97,6 +99,7 @@ export const DEFAULT_SETTINGS: Settings = {
   personaAutoStart: true,
   compactCodingPrompt: true,
   autoDiagnostics: true,
+  browserEngine: 'auto',
   imapHost: '',
   imapPort: 993,
   imapMailbox: 'INBOX',
@@ -113,9 +116,12 @@ export const DEFAULT_SETTINGS: Settings = {
 };
 
 export function normalizeSettings(value: Partial<Settings> | null | undefined): Settings {
+  const rawEngine = value?.browserEngine;
+  const browserEngine: Settings['browserEngine'] = rawEngine === 'obscura' || rawEngine === 'chromium' ? rawEngine : 'auto';
   return {
     ...DEFAULT_SETTINGS,
     ...(value ?? {}),
+    browserEngine,
     // An empty saved main slot means "default" (Qwen3.6 on llama-server), not "let Auto guess" (it guessed gemma4).
     autoModels: { ...DEFAULT_AUTO_MAP, ...(value?.autoModels ?? {}), main: value?.autoModels?.main?.trim() || DEFAULT_AUTO_MAP.main },
     toolSupport: { ...(value?.toolSupport ?? {}) },

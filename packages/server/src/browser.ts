@@ -23,11 +23,26 @@ export interface BrowserAction {
   action?: string;
   url?: string;
   selector?: string;
+  /** Compact ref id returned by browse extraction, e.g. "e3" or "@e3". */
+  ref?: string;
   text?: string;
   value?: string;
   key?: string;
   y?: number;
   ms?: number;
+}
+
+/** Resolve an interactive ref ("e3" or "@e3") or CSS selector into a usable DOM selector. */
+export function resolveRefSelector(ref?: string, selector?: string): string {
+  const raw = (ref ?? '').trim();
+  if (raw) {
+    const m = /^@?(e\d+)$/i.exec(raw);
+    if (m) return `[data-la-ref="${m[1]!.toLowerCase()}"]`;
+  }
+  const sel = (selector ?? '').trim();
+  const selMatch = /^@(e\d+)$/i.exec(sel) || /^(e\d+)$/i.exec(sel);
+  if (selMatch) return `[data-la-ref="${selMatch[1]!.toLowerCase()}"]`;
+  return selector ?? '';
 }
 
 export interface BrowserResult {
@@ -71,7 +86,7 @@ const PAYMENT_TEXT = /\b(pay\s*now|buy\s*now|place\s*order|complete\s*(purchase|
 /** True when an action attempts to type/fill a password field. Agents must never type passwords directly. */
 export function isPasswordAction(action: BrowserAction): boolean {
   if (action.type !== 'fill' && action.type !== 'type') return false;
-  const sel = `${action.selector || ''} ${action.text || ''}`;
+  const sel = `${action.selector || ''} ${action.ref || ''} ${action.text || ''}`;
   return PASSWORD_SELECTOR.test(sel);
 }
 
@@ -79,9 +94,9 @@ export function isPasswordAction(action: BrowserAction): boolean {
 export function isPaymentAction(url: string, actions: BrowserAction[]): boolean {
   const onPaymentUrl = PAYMENT_URL.test(url) || actions.some((a) => a.type === 'navigate' && PAYMENT_URL.test(a.url || ''));
   return actions.some((a) => {
-    if (a.type === 'submit') return onPaymentUrl || PAYMENT_TEXT.test(`${a.selector || ''} ${a.text || ''}`);
+    if (a.type === 'submit') return onPaymentUrl || PAYMENT_TEXT.test(`${a.selector || ''} ${a.ref || ''} ${a.text || ''}`);
     if (a.type === 'click') {
-      const target = `${a.selector || ''} ${a.text || ''}`;
+      const target = `${a.selector || ''} ${a.ref || ''} ${a.text || ''}`;
       if (PAYMENT_TEXT.test(target)) return true;
       if (onPaymentUrl && /\b(submit|confirm|continue|buy|pay|order)\b/i.test(target)) return true;
     }
@@ -248,29 +263,57 @@ const { chromium } = require('playwright');
     await page.goto(cfg.url, { waitUntil: 'domcontentloaded', timeout: 25000 });
     log.push('navigate ' + cfg.url);
     await snapLive();
+    const resolveSel = (a) => {
+      const r = String((a && a.ref) || '').trim();
+      const rm = /^@?(e\\d+)$/i.exec(r);
+      if (rm) return '[data-la-ref="' + rm[1].toLowerCase() + '"]';
+      const s = String((a && a.selector) || '').trim();
+      const sm = /^@?(e\\d+)$/i.exec(s);
+      if (sm) return '[data-la-ref="' + sm[1].toLowerCase() + '"]';
+      return s;
+    };
+    const stampRefs = async () => {
+      await page.evaluate(() => {
+        for (const prev of document.querySelectorAll('[data-la-ref]')) prev.removeAttribute('data-la-ref');
+        let idx = 0;
+        for (const el of document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]')) {
+          if (idx >= 35) break;
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          el.setAttribute('data-la-ref', 'e' + (++idx));
+        }
+      }).catch(() => {});
+    };
+    await stampRefs();
     for (const a of cfg.actions || []) {
       const kind = String((a && (a.type || a.action)) || '').toLowerCase();
+      const targetSel = resolveSel(a);
       if (kind === 'navigate' && a.url) { await page.goto(a.url, { waitUntil: 'domcontentloaded', timeout: 25000 }); log.push('navigate ' + a.url); }
       else if (kind === 'reload') { await page.reload({ waitUntil: 'domcontentloaded', timeout: 25000 }); log.push('reload'); }
       else if (kind === 'back') { await page.goBack({ waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {}); log.push('back'); }
-      else if (kind === 'click' && a.selector) { await page.click(a.selector, { timeout: 10000 }); log.push('click ' + a.selector); }
-      else if (kind === 'hover' && (a.selector || a.text)) {
-        const target = a.selector || 'text=' + a.text;
+      else if (kind === 'click' && (targetSel || a.text)) {
+        const clickTarget = targetSel || 'text=' + a.text;
+        await page.locator(clickTarget).first().click({ timeout: 10000 });
+        log.push('click ' + (a.ref || a.selector || a.text));
+      }
+      else if (kind === 'hover' && (targetSel || a.text)) {
+        const target = targetSel || 'text=' + a.text;
         await page.locator(target).first().hover({ timeout: 10000 });
-        log.push('hover ' + target);
+        log.push('hover ' + (a.ref || target));
       }
-      else if ((kind === 'fill' || kind === 'type') && a.selector) {
-        const isPw = await page.locator(a.selector).first().evaluate((el) => (el.type || '').toLowerCase() === 'password').catch(() => false);
+      else if ((kind === 'fill' || kind === 'type') && targetSel) {
+        const isPw = await page.locator(targetSel).first().evaluate((el) => (el.type || '').toLowerCase() === 'password').catch(() => false);
         if (isPw) throw new Error('Password field detected: ask the user to take over to sign in.');
-        await page.fill(a.selector, String(a.value ?? a.text ?? ''), { timeout: 10000 });
-        log.push('type ' + a.selector);
+        await page.fill(targetSel, String(a.value ?? a.text ?? ''), { timeout: 10000 });
+        log.push('type ' + (a.ref || a.selector));
       }
-      else if (kind === 'select' && a.selector) { await page.selectOption(a.selector, String(a.value ?? a.text ?? ''), { timeout: 10000 }); log.push('select ' + a.selector); }
+      else if (kind === 'select' && targetSel) { await page.selectOption(targetSel, String(a.value ?? a.text ?? ''), { timeout: 10000 }); log.push('select ' + (a.ref || a.selector)); }
       else if (kind === 'scroll') { await page.evaluate((dy) => window.scrollBy(0, dy), Number(a.y ?? 500)); log.push('scroll ' + (a.y ?? 500)); }
       else if (kind === 'press' && a.key) { await page.keyboard.press(a.key); log.push('press ' + a.key); }
-      else if (kind === 'submit' && a.selector) { await page.click(a.selector, { timeout: 10000 }); log.push('submit ' + a.selector); }
+      else if (kind === 'submit' && (targetSel || a.selector)) { await page.click(targetSel || 'form', { timeout: 10000 }); log.push('submit ' + (a.ref || a.selector)); }
       else if (kind === 'wait') { await page.waitForTimeout(Math.min(5000, Number(a.ms ?? 1000))); log.push('wait'); }
       else if (kind === 'extract') { log.push('extract'); }
+      await stampRefs();
       await snapLive();
     }
     const title = await page.title().catch(() => '');
@@ -305,18 +348,29 @@ const { chromium } = require('playwright');
       return compact.join('\\n').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 5500);
     }).catch(() => '');
     const elements = await page.evaluate(() => {
-      const seen = new Set();
+      for (const prev of document.querySelectorAll('[data-la-ref]')) prev.removeAttribute('data-la-ref');
+      const seenLinks = new Set();
       const out = [];
-      for (const a of Array.from(document.querySelectorAll('a[href]'))) {
-        if (out.length >= 18) break;
-        const link = a.href;
-        if (!link || !/^https?:\/\//i.test(link) || seen.has(link)) continue;
-        const label = (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '').replace(/\\s+/g, ' ').trim();
-        if (label.length < 3) continue;
-        const rect = a.getBoundingClientRect();
+      let idx = 0;
+      for (const el of Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]'))) {
+        if (out.length >= 30) break;
+        const rect = el.getBoundingClientRect();
         if (rect.width === 0 && rect.height === 0) continue;
-        seen.add(link);
-        out.push(label.slice(0, 70) + ' -> ' + link.slice(0, 180));
+        const tag = el.tagName.toLowerCase();
+        const role = el.getAttribute('role') || '';
+        const hrefAttr = tag === 'a' ? el.href : '';
+        if (tag === 'a' && hrefAttr && /^https?:\/\//i.test(hrefAttr) && seenLinks.has(hrefAttr)) continue;
+        const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.value || '').replace(/\\s+/g, ' ').trim();
+        if (!label && tag === 'a') continue;
+        const ref = 'e' + (++idx);
+        el.setAttribute('data-la-ref', ref);
+        const kind = tag === 'a' || role === 'link' ? 'link' : tag === 'button' || role === 'button' ? 'button' : tag;
+        if (tag === 'a' && hrefAttr && /^https?:\/\//i.test(hrefAttr)) {
+          seenLinks.add(hrefAttr);
+          out.push('[' + ref + '] ' + kind + ' "' + label.slice(0, 60) + '" -> ' + hrefAttr.slice(0, 180));
+        } else {
+          out.push('[' + ref + '] ' + kind + (label ? ' "' + label.slice(0, 60) + '"' : ''));
+        }
       }
       return out;
     }).catch(() => []);

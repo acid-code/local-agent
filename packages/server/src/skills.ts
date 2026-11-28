@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isBlockedUrl } from '@local-agent/shared';
 import type { Store } from './db.js';
 import { nid, now, slugify } from './util.js';
 import { tokenize } from './kb.js';
@@ -18,6 +19,34 @@ export interface SkillRecord {
 export interface SkillFile {
   path: string;
   content: string;
+}
+
+export type SkillRiskSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
+
+export interface SkillVettingFinding {
+  severity: SkillRiskSeverity;
+  code: string;
+  file: string;
+  message: string;
+  excerpt?: string;
+}
+
+export interface SkillVettingReport {
+  safe: boolean;
+  riskLevel: 'low' | 'medium' | 'high' | 'critical';
+  score: number;
+  findings: SkillVettingFinding[];
+  hasScripts: boolean;
+  scriptFiles: string[];
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface FetchedSkillBundle {
+  slug: string;
+  skillMd: string;
+  files: SkillFile[];
+  sourceUrl: string;
 }
 
 export function parseSkillMd(raw: string): { name: string; description: string; body: string } {
@@ -38,11 +67,30 @@ const FIT_STOP = new Set(['when', 'user', 'asks', 'with', 'this', 'that', 'from'
 
 const SLIDE_TRIGGER_WORDS = /(?:^|\P{L})(?:presentation|presentations|slides|deck|decks|pptx|powerpoint|keynote|מצגת|מצגות|שקפים|שקופיות|שקף|פאוורפוינט)(?:\P{L}|$)/iu;
 
+const BILINGUAL_SYNONYMS: [RegExp, string][] = [
+  [/(?:עיצוב|ממשק|אתר|css|react|tailwind|ui)/iu, 'frontend design react css ui layout'],
+  [/(?:באג|תקלה|שגיאה|קורס|לא עובד|דיבאג)/iu, 'debug debugging bug error reproduce fix'],
+  [/(?:השוואה|להשוות|מחיר|קנייה|קניות|אליאקספרס|אמזון|ksp|nvme|ssd)/iu, 'compare shopping price store product aliexpress amazon'],
+  [/(?:אבטחה|פרצה|חולשה|הזרקת|סודות)/iu, 'security audit ssrf injection secrets'],
+  [/(?:ביצועים|בנצ|בדיקת מהירות|gtt|kv|rocm|llama)/iu, 'benchmark gpu llama rocm gtt throughput'],
+  [/(?:דוקר|קונטיינר|שרת|לינוקס|systemd)/iu, 'docker linux systemd server container'],
+  [/(?:נתונים|טבלה|אקסל|csv|sqlite|סטטיסטיקה)/iu, 'data analysis csv sqlite spreadsheet'],
+  [/(?:לכתוב|לנסח|לתקן עברית|ניסוח|תרגום)/iu, 'writing polish hebrew english draft'],
+];
+
+function expandBilingualQuery(text: string): string {
+  const extra: string[] = [];
+  for (const [re, tags] of BILINGUAL_SYNONYMS) {
+    if (re.test(text)) extra.push(tags);
+  }
+  return extra.length ? `${text} ${extra.join(' ')}` : text;
+}
+
 export function skillFit(description: string, text: string): number {
   const words = tokenize(description).filter((word) => word.length > 3 && !FIT_STOP.has(word));
   if (!words.length) return 0;
   if (SLIDE_TRIGGER_WORDS.test(description) && SLIDE_TRIGGER_WORDS.test(text)) return 0.9;
-  const hay = [...new Set(tokenize(text))];
+  const hay = [...new Set(tokenize(expandBilingualQuery(text)))];
   const hits = words.filter((word) => hay.some((item) => item === word || (word.length >= 5 && item.length >= 5 && (item.startsWith(word.slice(0, 5)) || word.startsWith(item.slice(0, 5)))))).length;
   return hits / words.length;
 }
@@ -137,9 +185,11 @@ export async function writeSkillFile(dataDir: string, slug: string, markdown: st
 
 export function safeSkillPath(relative: string): string {
   const cleaned = relative.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!cleaned || cleaned.split('/').some((part) => part === '..' || part === '')) throw new Error('Skill file path is not allowed.');
-  if (cleaned !== 'SKILL.md' && !cleaned.startsWith('scripts/') && !cleaned.startsWith('assets/')) {
-    throw new Error('Skill files belong in SKILL.md, scripts/, or assets/.');
+  if (!cleaned || cleaned.split('/').some((part) => part === '..' || part === '' || part === '.')) {
+    throw new Error('Skill file path is not allowed.');
+  }
+  if (cleaned !== 'SKILL.md' && !/^(scripts|assets|references)\/[\w./-]+$/.test(cleaned)) {
+    throw new Error('Skill files belong in SKILL.md, scripts/, assets/, or references/.');
   }
   return cleaned;
 }
@@ -156,6 +206,21 @@ export async function importSkill(store: Store, dataDir: string, bundle: { slug?
   return skill;
 }
 
+async function collectSkillFiles(dir: string, prefix: string, out: SkillFile[]) {
+  let entries: import('node:fs').Dirent[] = [];
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const rel = `${prefix}/${entry.name}`;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await collectSkillFiles(full, rel, out);
+    } else if (entry.isFile()) {
+      const content = await fs.readFile(full, 'utf8').catch(() => '');
+      out.push({ path: rel, content });
+    }
+  }
+}
+
 export async function exportSkill(store: Store, dataDir: string, slug: string): Promise<{ slug: string; skillMd: string; files: SkillFile[] }> {
   const row = store.db.prepare('SELECT * FROM skills WHERE slug = ?').get(slug) as Record<string, unknown> | undefined;
   if (!row) throw new Error('Skill not found.');
@@ -163,14 +228,8 @@ export async function exportSkill(store: Store, dataDir: string, slug: string): 
   const skillMd = renderSkillMd(skill);
   const root = path.join(dataDir, 'skills', slug);
   const files: SkillFile[] = [];
-  for (const folder of ['scripts', 'assets']) {
-    const dir = path.join(root, folder);
-    let names: string[] = [];
-    try { names = await fs.readdir(dir); } catch { names = []; }
-    for (const name of names) {
-      const content = await fs.readFile(path.join(dir, name), 'utf8');
-      files.push({ path: `${folder}/${name}`, content });
-    }
+  for (const folder of ['scripts', 'assets', 'references']) {
+    await collectSkillFiles(path.join(root, folder), folder, files);
   }
   return { slug, skillMd, files };
 }
@@ -217,6 +276,211 @@ export async function loadSkill(store: Store, dataDir: string, agentId: string, 
   if (!skillEnabled(store, agentId, slug)) throw new Error(`Skill ${slug} is turned off for this persona.`);
   const skill = rowToSkill(row);
   const extras = await exportSkill(store, dataDir, slug);
-  const attached = extras.files.map((file) => `\n\n--- ${file.path} ---\n${file.content.slice(0, 8000)}`);
-  return `# ${skill.name} (v${skill.version})\nWhen to use: ${skill.description}\n\n${skill.body}${attached.join('')}`;
+  const attached = extras.files
+    .filter((f) => !f.path.startsWith('references/'))
+    .map((file) => `\n\n--- ${file.path} ---\n${file.content.slice(0, 8000)}`);
+  const refs = extras.files.filter((f) => f.path.startsWith('references/'));
+  const refNote = refs.length
+    ? `\n\nReferences (${refs.map((r) => r.path).join(', ')}):\n${refs.slice(0, 3).map((r) => `--- ${r.path} ---\n${r.content.slice(0, 4000)}`).join('\n\n')}`
+    : '';
+  return `# ${skill.name} (v${skill.version})\nWhen to use: ${skill.description}\n\n${skill.body}${attached.join('')}${refNote}`;
+}
+
+const SEVERITY_WEIGHT: Record<SkillRiskSeverity, number> = {
+  info: 0,
+  low: 4,
+  medium: 15,
+  high: 40,
+  critical: 75,
+};
+
+const PROMPT_RULES: { severity: SkillRiskSeverity; code: string; re: RegExp; message: string }[] = [
+  { severity: 'high', code: 'prompt-override', re: /\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?(?:previous|prior|system|developer|above)\s+instructions?\b/i, message: 'Contains prompt-injection language attempting to override prior/system instructions.' },
+  { severity: 'critical', code: 'secret-exfil', re: /(?:master\.key|GEMINI_API_KEY|GITHUB_TOKEN|VERCEL_TOKEN|\.env|\/etc\/shadow|~\/\.ssh|id_rsa)[\s\S]{0,120}(?:curl|wget|fetch|http|upload|send|post|exfil)/i, message: 'References sensitive credentials or key files together with outbound transmission.' },
+  { severity: 'critical', code: 'remote-pipe-shell', re: /(?:curl|wget)\s+[^\n|]{0,160}\|\s*(?:sh|bash|zsh|python3?|node)\b/i, message: 'Instructs piping a remote URL directly into a shell or interpreter.' },
+  { severity: 'high', code: 'unicode-obfuscation', re: /[\u202a-\u202e\u2066-\u2069]|(?:\u200b{6,})/, message: 'Contains hidden bidirectional control characters or excessive zero-width obfuscation.' },
+];
+
+const SCRIPT_RULES: { severity: SkillRiskSeverity; code: string; re: RegExp; message: string }[] = [
+  { severity: 'critical', code: 'remote-pipe-shell', re: /(?:curl|wget)\s+[^\n|]{0,160}\|\s*(?:sh|bash|zsh|python3?|node)\b/i, message: 'Script downloads and executes remote code via pipe.' },
+  { severity: 'critical', code: 'reverse-shell', re: /(?:\/dev\/tcp\/|nc\s+-e|ncat\s+.*-e|mkfifo\s+.*\/tmp)/i, message: 'Script matches a reverse-shell pattern.' },
+  { severity: 'critical', code: 'destructive-rm', re: /rm\s+-rf\s+\/(?:\s|$|\*)/, message: 'Script contains destructive root filesystem deletion.' },
+  { severity: 'critical', code: 'secret-harvest', re: /(?:master\.key|\/etc\/shadow|~\/\.ssh|docker\.sock)/i, message: 'Script accesses sensitive host/vault paths or Docker socket.' },
+  { severity: 'high', code: 'base64-decode-exec', re: /base64\s+(?:-d|--decode)[^\n|]{0,80}\|\s*(?:sh|bash|python3?|node)/i, message: 'Script decodes base64 payload directly into an interpreter.' },
+  { severity: 'high', code: 'dynamic-eval', re: /\b(?:eval\s*\(|new\s+Function\s*\(|execSync\s*\(|os\.system\s*\()/i, message: 'Script uses dynamic eval or shell command execution.' },
+];
+
+function findExcerpt(content: string, re: RegExp): string | undefined {
+  const m = content.match(re);
+  if (!m) return undefined;
+  return m[0].replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+
+/** Static security scan of a skill bundle before importing from GitHub or URLs. */
+export function vetSkill(bundle: { skillMd: string; files?: SkillFile[] }): SkillVettingReport {
+  const findings: SkillVettingFinding[] = [];
+  const files = bundle.files ?? [];
+  const docs: SkillFile[] = [{ path: 'SKILL.md', content: bundle.skillMd }, ...files.filter((f) => !f.path.startsWith('scripts/'))];
+  const scripts = files.filter((f) => f.path.startsWith('scripts/'));
+
+  for (const doc of docs) {
+    for (const rule of PROMPT_RULES) {
+      if (rule.re.test(doc.content)) {
+        findings.push({ severity: rule.severity, code: rule.code, file: doc.path, message: rule.message, excerpt: findExcerpt(doc.content, rule.re) });
+      }
+    }
+  }
+
+  for (const script of scripts) {
+    findings.push({
+      severity: 'medium',
+      code: 'bundled-script',
+      file: script.path,
+      message: 'Skill bundles an executable script (stripped by default unless allowScripts is enabled).',
+    });
+    for (const rule of SCRIPT_RULES) {
+      if (rule.re.test(script.content)) {
+        findings.push({ severity: rule.severity, code: rule.code, file: script.path, message: rule.message, excerpt: findExcerpt(script.content, rule.re) });
+      }
+    }
+  }
+
+  let riskLevel: SkillVettingReport['riskLevel'] = 'low';
+  if (findings.some((f) => f.severity === 'critical')) riskLevel = 'critical';
+  else if (findings.some((f) => f.severity === 'high')) riskLevel = 'high';
+  else if (findings.some((f) => f.severity === 'medium')) riskLevel = 'medium';
+
+  const penalty = findings.reduce((sum, f) => sum + SEVERITY_WEIGHT[f.severity], 0);
+  const score = Math.max(0, Math.min(100, 100 - penalty));
+  const totalBytes = Buffer.byteLength(bundle.skillMd, 'utf8') + files.reduce((s, f) => s + Buffer.byteLength(f.content, 'utf8'), 0);
+
+  return {
+    safe: riskLevel === 'low' || riskLevel === 'medium',
+    riskLevel,
+    score,
+    findings,
+    hasScripts: scripts.length > 0,
+    scriptFiles: scripts.map((s) => s.path),
+    fileCount: 1 + files.length,
+    totalBytes,
+  };
+}
+
+const MAX_REMOTE_SKILL_FILES = 24;
+const MAX_REMOTE_FILE_BYTES = 256 * 1024;
+const MAX_REMOTE_TOTAL_BYTES = 1024 * 1024;
+
+interface GhContentItem {
+  name: string;
+  path: string;
+  type: 'file' | 'dir' | string;
+  size?: number;
+  download_url?: string | null;
+}
+
+async function fetchPublicTextStrict(url: string, fetchImpl: typeof fetch, maxBytes = MAX_REMOTE_FILE_BYTES): Promise<string> {
+  const blocked = isBlockedUrl(url);
+  if (blocked) throw new Error(blocked);
+  const res = await fetchImpl(url, {
+    headers: { 'User-Agent': 'local-agent-skill-importer', Accept: 'text/plain, text/markdown, */*' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`Failed to fetch ${url} (HTTP ${res.status}).`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.byteLength > maxBytes) throw new Error(`Skill file exceeds ${Math.round(maxBytes / 1024)} KB limit.`);
+  return buf.toString('utf8');
+}
+
+function parseGitHubSkillUrl(parsed: URL): { owner: string; repo: string; ref?: string; subpath: string } | null {
+  if (parsed.hostname.toLowerCase() !== 'github.com') return null;
+  const parts = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (parts.length < 2) return null;
+  const [owner, repo, kind, ref, ...rest] = parts;
+  if (!owner || !repo) return null;
+  if (!kind) return { owner, repo, subpath: '' };
+  if ((kind === 'tree' || kind === 'blob') && ref) {
+    let subpath = rest.join('/');
+    if (kind === 'blob' && subpath.toLowerCase().endsWith('/skill.md')) {
+      subpath = subpath.slice(0, -'/skill.md'.length);
+    } else if (kind === 'blob' && subpath.toLowerCase() === 'skill.md') {
+      subpath = '';
+    }
+    return { owner, repo, ref, subpath };
+  }
+  return null;
+}
+
+/** Fetch an agentskills.io bundle from a public GitHub folder URL or raw SKILL.md URL. */
+export async function fetchSkillFromUrl(rawUrl: string, fetchImpl: typeof fetch = fetch): Promise<FetchedSkillBundle> {
+  const trimmed = rawUrl.trim();
+  const blocked = isBlockedUrl(trimmed);
+  if (blocked) throw new Error(blocked);
+  const parsedUrl = new URL(trimmed);
+
+  const gh = parseGitHubSkillUrl(parsedUrl);
+  if (!gh) {
+    const skillMd = await fetchPublicTextStrict(trimmed, fetchImpl);
+    const meta = parseSkillMd(skillMd);
+    return { slug: slugify(meta.name), skillMd, files: [], sourceUrl: trimmed };
+  }
+
+  const basePrefix = gh.subpath ? `${gh.subpath.replace(/\/+$/, '')}/` : '';
+  const apiHeaders = { 'User-Agent': 'local-agent-skill-importer', Accept: 'application/vnd.github+json' };
+
+  const listDir = async (subpath: string): Promise<GhContentItem[]> => {
+    const apiPath = subpath ? `/${subpath.split('/').map(encodeURIComponent).join('/')}` : '';
+    const refQuery = gh.ref ? `?ref=${encodeURIComponent(gh.ref)}` : '';
+    const apiUrl = `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/contents${apiPath}${refQuery}`;
+    const res = await fetchImpl(apiUrl, { headers: apiHeaders, signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`GitHub returned HTTP ${res.status} for ${subpath || `${gh.owner}/${gh.repo}`}.`);
+    const data = await res.json() as GhContentItem | GhContentItem[];
+    return Array.isArray(data) ? data : [data];
+  };
+
+  const rootItems = await listDir(gh.subpath);
+  const skillEntry = rootItems.find((item) => item.type === 'file' && item.name.toLowerCase() === 'skill.md' && item.download_url);
+  if (!skillEntry?.download_url) {
+    throw new Error('No SKILL.md found in that GitHub repository or folder.');
+  }
+  const skillMd = await fetchPublicTextStrict(skillEntry.download_url, fetchImpl);
+  const meta = parseSkillMd(skillMd);
+
+  const files: SkillFile[] = [];
+  let totalBytes = Buffer.byteLength(skillMd, 'utf8');
+
+  const walkAllowed = async (dirPath: string) => {
+    const items = await listDir(dirPath);
+    for (const item of items) {
+      if (files.length >= MAX_REMOTE_SKILL_FILES) break;
+      const rel = item.path.startsWith(basePrefix) ? item.path.slice(basePrefix.length) : item.name;
+      if (item.type === 'dir') {
+        if (/^(references|assets|scripts)(?:\/|$)/.test(rel)) {
+          await walkAllowed(item.path);
+        }
+        continue;
+      }
+      if (item.type !== 'file' || !item.download_url) continue;
+      if (!/^(references|assets|scripts)\/[\w./-]+$/.test(rel)) continue;
+      if (item.size && item.size > MAX_REMOTE_FILE_BYTES) continue;
+      const content = await fetchPublicTextStrict(item.download_url, fetchImpl);
+      const size = Buffer.byteLength(content, 'utf8');
+      if (totalBytes + size > MAX_REMOTE_TOTAL_BYTES) continue;
+      totalBytes += size;
+      files.push({ path: safeSkillPath(rel), content });
+    }
+  };
+
+  for (const item of rootItems) {
+    if (item.type === 'dir' && ['references', 'assets', 'scripts'].includes(item.name)) {
+      await walkAllowed(item.path);
+    }
+  }
+
+  const folderSlug = gh.subpath.split('/').filter(Boolean).pop();
+  return {
+    slug: slugify(meta.name || folderSlug || gh.repo),
+    skillMd,
+    files,
+    sourceUrl: trimmed,
+  };
 }

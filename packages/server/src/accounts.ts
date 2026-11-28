@@ -229,5 +229,5 @@ export const MEMBER_ROUTES = new Set([
   'GET /api/live',
   'GET /api/kb/collections', 'POST /api/kb/collections', 'POST /api/kb/collections/:id/files', 'GET /api/kb/collections/:id/files',
   'DELETE /api/kb/collections/:id/files/:docId', 'DELETE /api/kb/collections/:id', 'POST /api/kb/collections/:id/reindex', 'POST /api/kb/search',
-  'GET /api/skills', 'GET /api/skills/:slug',
+  'GET /api/skills', 'GET /api/skills/packs', 'GET /api/skills/:slug',
 ]);
