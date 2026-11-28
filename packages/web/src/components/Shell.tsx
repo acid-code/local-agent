@@ -6,7 +6,8 @@ import { LayoutGrid, Plus, Search, Star, Activity, Bell, BellOff, Info, MessageS
 import { Menu } from './ui';
 import { Toaster } from './Toaster';
 import { api, post } from '../lib/api';
-import { desktopNotifyEnabled, sendDesktopNotification, shouldSendNotification } from '../lib/notifications';
+import { errorText, toast } from '../lib/toast';
+import { closeDesktopNotification, desktopNotifyAlwaysUrgent, desktopNotifyEnabled, sendDesktopNotification, shouldSendNotification, type DesktopNotifyActionEvent } from '../lib/notifications';
 import { Face, type FaceAgent } from './Face';
 import { t, fmt } from '../i18n';
 
@@ -108,10 +109,50 @@ export function Shell({ username, role = 'owner', onLogout, children }: { userna
   activePersonaRef.current = activePersona;
   useEffect(() => {
     const goTo = (route?: string) => { if (route && route.startsWith('/')) navigate(route); };
-    const offNative = (window as unknown as { localAgent?: { onNotificationClick?: (cb: (p: { route?: string }) => void) => () => void } }).localAgent?.onNotificationClick?.((p) => goTo(p?.route));
+    const bridge = (window as unknown as {
+      localAgent?: {
+        onNotificationClick?: (cb: (p: { route?: string }) => void) => () => void;
+        onNotificationAction?: (cb: (p: DesktopNotifyActionEvent) => void) => () => void;
+      };
+    }).localAgent;
+    const offNative = bridge?.onNotificationClick?.((p) => goTo(p?.route));
+    const offNativeAction = bridge?.onNotificationAction?.(async (p) => {
+      if (p?.kind === 'approval' && p.approvalId && (p.decision === 'approve' || p.decision === 'deny')) {
+        if (p.approvalId === 'test') {
+          toast(p.decision === 'approve' ? t('Test action clicked: Approve') : t('Test action clicked: Deny'), 'ok');
+          return;
+        }
+        try {
+          await post(`/api/approvals/${encodeURIComponent(p.approvalId)}`, { decision: p.decision });
+          toast(p.decision === 'approve' ? t('Approved') : t('Denied'), 'ok');
+        } catch (err) {
+          toast(errorText(err), 'error');
+        }
+        window.dispatchEvent(new CustomEvent('la:resync'));
+      } else if (p?.route) {
+        goTo(p.route);
+      }
+    });
     const onWebNav = (event: Event) => goTo((event as CustomEvent<string>).detail);
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as { type?: string; route?: string; id?: string; decision?: string } | undefined;
+      if (!msg?.type) return;
+      if (msg.type === 'la:navigate') goTo(msg.route);
+      if (msg.type === 'la:approval-decided') {
+        if (msg.id === 'test') {
+          toast(msg.decision === 'approve' ? t('Test action clicked: Approve') : t('Test action clicked: Deny'), 'ok');
+        }
+        window.dispatchEvent(new CustomEvent('la:resync'));
+      }
+    };
     window.addEventListener('la:navigate', onWebNav);
-    return () => { offNative?.(); window.removeEventListener('la:navigate', onWebNav); };
+    navigator.serviceWorker?.addEventListener('message', onSwMessage);
+    return () => {
+      offNative?.();
+      offNativeAction?.();
+      window.removeEventListener('la:navigate', onWebNav);
+      navigator.serviceWorker?.removeEventListener('message', onSwMessage);
+    };
   }, [navigate]);
   useEffect(() => {
     const onActive = (event: Event) => setActivePersona((event as CustomEvent<string | null>).detail ?? null);
@@ -184,28 +225,41 @@ export function Shell({ username, role = 'owner', onLogout, children }: { userna
         const enabled = desktopNotifyEnabled();
         const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
         const hidden = Boolean(document.hidden);
-        if (data.type === 'approval' && data.approval?.status === 'pending') {
-          const aid = data.agentId as string | undefined;
-          const p = aid ? personasRef.current.find((row) => row.id === aid) : undefined;
-          if (shouldSendNotification({ kind: 'approval', focused, hidden, muted: p?.notify === 'mute', enabled, samePersona: Boolean(aid && activePersonaRef.current === aid) })) {
-            void sendDesktopNotification({
-              title: `${p?.name || t('Agent')} — ${t('Approval needed')}`,
-              body: String(data.approval.reason || data.approval.toolName || ''),
-              route: aid ? `/?persona=${aid}` : '/',
-              tag: `approval:${data.approval.id}`,
-              urgent: true,
-            });
+        const alwaysUrgent = desktopNotifyAlwaysUrgent();
+        if (data.type === 'approval' && data.approval) {
+          if (data.approval.status === 'pending') {
+            const aid = data.agentId as string | undefined;
+            const p = aid ? personasRef.current.find((row) => row.id === aid) : undefined;
+            if (shouldSendNotification({ kind: 'approval', focused, hidden, muted: p?.notify === 'mute', enabled, samePersona: Boolean(aid && activePersonaRef.current === aid), alwaysUrgent })) {
+              void sendDesktopNotification({
+                title: `${p?.name || t('Agent')} — ${t('Approval needed')}`,
+                body: String(data.approval.reason || data.approval.toolName || ''),
+                route: aid ? `/?persona=${aid}` : '/',
+                tag: `approval-${data.approval.id}`,
+                approvalId: String(data.approval.id),
+                requireInteraction: true,
+                urgent: true,
+                actions: [
+                  { action: 'approve', title: t('Approve') },
+                  { action: 'deny', title: t('Deny') },
+                ],
+              });
+            }
+          } else {
+            void closeDesktopNotification(`approval-${data.approval.id}`);
           }
         } else if (data.type === 'secret' && data.request) {
           const aid = data.agentId as string | undefined;
           const p = aid ? personasRef.current.find((row) => row.id === aid) : undefined;
-          if (shouldSendNotification({ kind: 'secret', focused, hidden, muted: p?.notify === 'mute', enabled, samePersona: Boolean(aid && activePersonaRef.current === aid) })) {
+          if (shouldSendNotification({ kind: 'secret', focused, hidden, muted: p?.notify === 'mute', enabled, samePersona: Boolean(aid && activePersonaRef.current === aid), alwaysUrgent })) {
             void sendDesktopNotification({
               title: `${p?.name || t('Agent')} — ${t('Secret needed')}`,
               body: `${data.request.name}: ${String(data.request.reason || '')}`.trim(),
               route: '/settings#vault',
-              tag: `secret:${data.request.id}`,
+              tag: `secret-${data.request.id}`,
+              requireInteraction: true,
               urgent: true,
+              actions: [{ action: 'open', title: t('Open vault') }],
             });
           }
         } else if (data.type === 'done' && data.run && !data.run.parentRunId && !data.run.cursor?.helperId) {

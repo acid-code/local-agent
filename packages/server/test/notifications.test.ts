@@ -8,6 +8,11 @@ describe('desktop notification triggers', () => {
     expect(shouldSendNotification({ kind: 'approval', focused: true, hidden: false, enabled: true, samePersona: false })).toBe(true);
     expect(shouldSendNotification({ kind: 'approval', focused: true, hidden: false, enabled: true, samePersona: true })).toBe(false);
     expect(shouldSendNotification({ kind: 'secret', focused: false, hidden: false, enabled: true, samePersona: true })).toBe(true);
+    // With alwaysUrgent enabled, approvals & secrets notify even when focused on the same persona, unless muted or disabled.
+    expect(shouldSendNotification({ kind: 'approval', focused: true, hidden: false, enabled: true, samePersona: true, alwaysUrgent: true })).toBe(true);
+    expect(shouldSendNotification({ kind: 'secret', focused: true, hidden: false, enabled: true, samePersona: true, alwaysUrgent: true })).toBe(true);
+    expect(shouldSendNotification({ kind: 'approval', focused: true, hidden: false, enabled: true, samePersona: true, alwaysUrgent: true, muted: true })).toBe(false);
+    expect(shouldSendNotification({ kind: 'approval', focused: true, hidden: false, enabled: false, samePersona: true, alwaysUrgent: true })).toBe(false);
   });
 
   it('notifies for completed/failed runs only when unfocused or hidden, and respects mute/disable', () => {

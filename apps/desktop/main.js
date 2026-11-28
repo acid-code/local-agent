@@ -3,6 +3,7 @@ const { app, BrowserWindow, Menu, MenuItem, Notification, dialog, ipcMain, shell
 const fs = require('fs');
 const path = require('path');
 const updates = require('./updater');
+const { buildWindowsToastXml, parseProtocolUrl } = require('./notifications');
 
 const SETUP = path.join(__dirname, 'setup.html');
 
@@ -238,23 +239,60 @@ ipcMain.handle('check-for-updates', async () => {
 ipcMain.handle('install-update', () => ({ ok: updates.install() }));
 ipcMain.handle('open-release-page', () => { updates.openReleasePage(); return { ok: true }; });
 
+function focusWindow(win) {
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+function handleProtocolUrl(win, rawUrl) {
+  const parsed = parseProtocolUrl(rawUrl);
+  if (!parsed || !win) return false;
+  if (parsed.kind === 'approval') {
+    // Keep window backgrounded so inline Approve/Deny from Windows Action Center stays seamless.
+    win.webContents.send('notification-action', parsed);
+    return true;
+  }
+  focusWindow(win);
+  win.webContents.send('notification-click', { route: parsed.route });
+  return true;
+}
+
 ipcMain.handle('show-notification', (event, payload) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   const title = String(payload?.title || 'local-agent').slice(0, 120);
   const body = String(payload?.body || '').slice(0, 240);
   const route = typeof payload?.route === 'string' && payload.route.startsWith('/') ? payload.route : '/';
+  const approvalId = typeof payload?.approvalId === 'string' ? payload.approvalId : '';
+  const actions = Array.isArray(payload?.actions)
+    ? payload.actions
+        .filter((item) => item && typeof item.action === 'string' && typeof item.title === 'string' && item.title.trim())
+        .slice(0, 3)
+    : [];
+  const silent = Boolean(payload?.silent);
   if (win && !win.isFocused() && payload?.flash !== false) {
     try { win.flashFrame(true); } catch { /* ignore */ }
   }
   if (!Notification.isSupported()) return { ok: false, unsupported: true };
-  const notif = new Notification({ title, body, silent: Boolean(payload?.silent) });
-  notif.on('click', () => {
-    if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
-    win.webContents.send('notification-click', { route });
-  });
+
+  let notif = null;
+  if (process.platform === 'win32' && actions.length > 0) {
+    try {
+      const toastXml = buildWindowsToastXml({ title, body, route, actions, approvalId, silent });
+      notif = new Notification({ toastXml });
+    } catch {
+      notif = null;
+    }
+  }
+  if (!notif) {
+    notif = new Notification({ title, body, silent, urgency: payload?.urgent ? 'critical' : 'normal' });
+    notif.on('click', () => {
+      if (!win) return;
+      focusWindow(win);
+      win.webContents.send('notification-click', { route });
+    });
+  }
   notif.show();
   return { ok: true };
 });
@@ -291,16 +329,34 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
     const win = BrowserWindow.getAllWindows()[0];
     if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.focus();
+    const protoArg = Array.isArray(argv) ? argv.find((arg) => typeof arg === 'string' && arg.toLowerCase().startsWith('local-agent://')) : '';
+    if (protoArg && handleProtocolUrl(win, protoArg)) return;
+    focusWindow(win);
+  });
+
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win) handleProtocolUrl(win, url);
   });
 
   app.whenReady().then(() => {
     app.setAppUserModelId('com.localagent.desktop');
-    createWindow();
+    try {
+      if (process.defaultApp && process.argv.length >= 2) {
+        app.setAsDefaultProtocolClient('local-agent', process.execPath, [path.resolve(process.argv[1])]);
+      } else {
+        app.setAsDefaultProtocolClient('local-agent');
+      }
+    } catch { /* ignore protocol registration failures in constrained environments */ }
+    const win = createWindow();
+    const initialProto = process.argv.find((arg) => typeof arg === 'string' && arg.toLowerCase().startsWith('local-agent://'));
+    if (initialProto) {
+      win.webContents.once('did-finish-load', () => { handleProtocolUrl(win, initialProto); });
+    }
     updates.startUpdates();
   });
 

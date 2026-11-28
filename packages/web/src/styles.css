@@ -2232,28 +2232,50 @@ button.state-card:hover, a.state-card:hover { background: var(--bg-3); }
 .preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
 .preset-card { display: flex; flex-direction: column; gap: 6px; padding: 12px; border: 1px solid var(--line); border-radius: calc(10px * var(--round)); background: var(--bg-1); }
 
-/* Cute Grok-bot-style blob persona animations.
-   Float, hop and think move the whole <svg> box with transform: that runs on the compositor (its own GPU layer),
-   so it stays smooth at fractional Windows scaling and while the chat streams. Animating the SVG's inner <g>
-   instead repaints the shape (and its drop-shadow) on the main thread every frame and snaps to whole pixels,
-   which is what jittered. Only the faces that are meant to be alive animate; faces in lists stay still. */
-.face.blob { transform-origin: 50% 56%; }
+/* Cute Grok-bot-style floating companion persona animations & cursor tracking.
+   Float, hop and think move the inner bot group or SVG with compositor transforms so it stays
+   smooth at fractional Windows scaling and while the chat streams. Cursor-tracking sets CSS variables
+   (--eye-x, --eye-y, --bot-tilt) via one shared rAF loop. */
+.face.blob { transform-origin: 50% 56%; rotate: var(--bot-tilt, 0deg); transition: rotate 0.14s ease-out; }
+.face.blob .blob-visor-track { transform: translate(calc(var(--eye-x, 0px) * 0.34), calc(var(--eye-y, 0px) * 0.34)); }
+.face.blob .blob-eyes-track { transform: translate(var(--eye-x, 0px), var(--eye-y, 0px)); }
+.face.blob .blob-shadow { fill: rgba(0, 0, 0, 0.22); transform-box: fill-box; transform-origin: 50% 50%; }
+:root[data-scheme="dark"] .face.blob .blob-shadow { fill: rgba(0, 0, 0, 0.42); }
 .pin-face .face.blob,
 .state-hero .face.blob,
+.chat-empty .face.blob,
+.gallery-card .face.blob,
+.pane-avatar .face.blob,
 .head-pill .face.blob,
-.persona-row .face.blob { transition: transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1); backface-visibility: hidden; }
-.pin-face .face.blob,
-.state-hero .face.blob { animation: blob-float 3.8s ease-in-out infinite; animation-delay: var(--float-delay, 0s); will-change: transform; }
+.persona-row .face.blob { transition: transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1), rotate 0.14s ease-out; backface-visibility: hidden; }
+.pin-face .face.blob .blob-inner,
+.state-hero .face.blob .blob-inner,
+.chat-empty .face.blob .blob-inner,
+.gallery-card .face.blob .blob-inner,
+.pane-avatar .face.blob .blob-inner { animation: blob-float 3.6s ease-in-out infinite; animation-delay: var(--float-delay, 0s); transform-box: fill-box; transform-origin: 50% 50%; will-change: transform; }
+.pin-face .face.blob .blob-shadow,
+.state-hero .face.blob .blob-shadow,
+.chat-empty .face.blob .blob-shadow,
+.gallery-card .face.blob .blob-shadow,
+.pane-avatar .face.blob .blob-shadow { animation: blob-shadow-float 3.6s ease-in-out infinite; animation-delay: var(--float-delay, 0s); }
 .pin-face:hover .face.blob,
 .persona-row:hover .face.blob,
 .head-pill:hover .face.blob,
+.gallery-card:hover .face.blob,
 .state-hero:hover .face.blob { animation: blob-hop 0.55s cubic-bezier(0.34, 1.56, 0.64, 1); will-change: transform; }
+.pin-face:hover .face.blob .blob-eye,
+.head-pill:hover .face.blob .blob-eye,
+.state-hero:hover .face.blob .blob-eye { fill: #ffffff; }
 .pin-face:active .face.blob { transform: scale(1.08, 0.9); }
-.head-pill:has(.head-live) .face.blob { animation: blob-think 1.35s ease-in-out infinite; will-change: transform; }
-/* Blinks stay inside the SVG (eyes move against the body), so keep them to the few faces in focus. */
+.head-pill:has(.head-live) .face.blob,
+.computer-thumb.awake .face.blob { animation: blob-think 1.35s ease-in-out infinite; will-change: transform; }
+/* Blinks stay inside the visor (separate .blob-eyes-track vs .blob-eyes groups compose cleanly). */
 .pin-face .face.blob .blob-eyes,
 .state-hero .face.blob .blob-eyes,
-.head-pill .face.blob .blob-eyes { animation: blob-blink 5.4s ease-in-out infinite; animation-delay: var(--blink-delay, 0s); transform-box: fill-box; transform-origin: 50% 50%; }
+.chat-empty .face.blob .blob-eyes,
+.gallery-card .face.blob .blob-eyes,
+.pane-avatar .face.blob .blob-eyes,
+.head-pill .face.blob .blob-eyes { animation: blob-blink 5.2s ease-in-out infinite; animation-delay: var(--blink-delay, 0s); transform-box: fill-box; transform-origin: 50% 50%; }
 .head-pill:has(.head-live) .face.blob .blob-eyes { animation: blob-blink 1.8s ease-in-out infinite; }
 
 /* Percentages are of the face's own size (2.2 of 64 viewBox units ≈ 3.4%), so motion scales with the face. */
@@ -2263,8 +2285,12 @@ button.state-card:hover, a.state-card:hover { background: var(--bg-3); }
   96.5% { transform: scaleY(0.14); }
 }
 @keyframes blob-float {
-  0%, 100% { transform: translate3d(0, 0, 0) scale(1, 1); }
-  50% { transform: translate3d(0, -3.4%, 0) scale(0.985, 1.02); }
+  0%, 100% { transform: translate3d(0, 1.2px, 0) scale(1, 1); }
+  50% { transform: translate3d(0, -3.2px, 0) scale(0.985, 1.02); }
+}
+@keyframes blob-shadow-float {
+  0%, 100% { transform: scale(1.04, 1); opacity: 0.92; }
+  50% { transform: scale(0.76, 0.85); opacity: 0.45; }
 }
 @keyframes blob-hop {
   0% { transform: translate3d(0, 0, 0) scale(1, 1) rotate(0deg); }
@@ -2278,9 +2304,14 @@ button.state-card:hover, a.state-card:hover { background: var(--bg-3); }
   50% { transform: translate3d(0, -4.7%, 0) scale(0.97, 1.04) rotate(3deg); }
 }
 @media (prefers-reduced-motion: reduce) {
+  .typing span, .typing em,
   .face.blob,
-  .face.blob .blob-eyes,
-  .typing span, .typing em { animation: none !important; transition: none !important; will-change: auto !important; }
+  .face.blob .blob-inner,
+  .face.blob .blob-shadow,
+  .face.blob .blob-eyes { animation: none !important; transition: none !important; will-change: auto !important; }
+  .face.blob { rotate: 0deg !important; }
+  .face.blob .blob-visor-track,
+  .face.blob .blob-eyes-track { transform: none !important; }
 }
 
 /* Sleek minimal scrollbars (replaces chunky Windows default scrollbar with arrows) */

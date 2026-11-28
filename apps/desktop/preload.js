@@ -16,6 +16,11 @@ contextBridge.exposeInMainWorld('localAgent', {
     ipcRenderer.on('notification-click', listener);
     return () => ipcRenderer.removeListener('notification-click', listener);
   },
+  onNotificationAction: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('notification-action', listener);
+    return () => ipcRenderer.removeListener('notification-action', listener);
+  },
   onUpdateStatus: (callback) => {
     const listener = (_event, status) => callback(status);
     ipcRenderer.on('update-status', listener);

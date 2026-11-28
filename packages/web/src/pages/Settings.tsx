@@ -4,7 +4,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { api, post } from '../lib/api';
 import { errorText, toast } from '../lib/toast';
 import { Appearance } from '../components/Appearance';
-import { desktopNotifyEnabled, requestNotificationPermission, sendDesktopNotification, setDesktopNotifyEnabled } from '../lib/notifications';
+import { desktopNotifyAlwaysUrgent, desktopNotifyEnabled, getNotificationStatus, requestNotificationPermission, sendDesktopNotification, setDesktopNotifyAlwaysUrgent, setDesktopNotifyEnabled } from '../lib/notifications';
 import { AccountCard, People, QuotaCard } from '../components/People';
 import { ImageRole } from '../components/ImageRole';
 import { PullModel } from '../components/PullModel';
@@ -527,6 +527,9 @@ export function Settings({ role = 'owner' }: { role?: 'owner' | 'member' }) {
 
 function NotificationsCard() {
   const [enabled, setEnabled] = useState(() => desktopNotifyEnabled());
+  const [alwaysUrgent, setAlwaysUrgent] = useState(() => desktopNotifyAlwaysUrgent());
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof getNotificationStatus>> | null>(null);
+  useEffect(() => { void getNotificationStatus().then(setStatus); }, [enabled]);
   return (
     <div className="card">
       <h3>{tr('Desktop notifications')}</h3>
@@ -541,12 +544,26 @@ function NotificationsCard() {
             if (on) {
               const perm = await requestNotificationPermission();
               if (perm === 'denied') toast(tr('Notifications are blocked in browser settings.'), 'error');
+              void getNotificationStatus().then(setStatus);
             }
           }}
         />
         <span>{tr('Notify on Windows when an agent needs approval or finishes running.')}</span>
       </label>
-      <div className="row" style={{ marginTop: 8 }}>
+      <label className="check" style={{ marginTop: 6 }}>
+        <input
+          type="checkbox"
+          checked={alwaysUrgent}
+          disabled={!enabled}
+          onChange={(e) => {
+            const on = e.target.checked;
+            setAlwaysUrgent(on);
+            setDesktopNotifyAlwaysUrgent(on);
+          }}
+        />
+        <span>{tr('Pop up Windows alerts for approvals & secrets even while this window is open')}</span>
+      </label>
+      <div className="row wrap" style={{ marginTop: 8, gap: 8 }}>
         <button
           type="button"
           className="btn ghost small"
@@ -567,7 +584,39 @@ function NotificationsCard() {
         >
           {tr('Test notification')}
         </button>
+        <button
+          type="button"
+          className="btn ghost small"
+          onClick={async () => {
+            const perm = await requestNotificationPermission();
+            if (perm === 'denied') {
+              toast(tr('Notifications are blocked in browser settings.'), 'error');
+              return;
+            }
+            const ok = await sendDesktopNotification({
+              title: `${tr('Agent')} — ${tr('Approval needed')}`,
+              body: tr('Test approval buttons right from Windows Action Center.'),
+              route: '/',
+              tag: 'approval-test',
+              approvalId: 'test',
+              requireInteraction: true,
+              urgent: true,
+              actions: [
+                { action: 'approve', title: tr('Approve') },
+                { action: 'deny', title: tr('Deny') },
+              ],
+            });
+            toast(ok ? tr('Test sent.') : tr('Notifications are blocked in browser settings.'), ok ? 'ok' : 'error');
+          }}
+        >
+          {tr('Test approval buttons')}
+        </button>
       </div>
+      <p className="faint small" style={{ marginTop: 8, marginBottom: 0 }}>
+        {status?.channel === 'web'
+          ? tr('Action buttons need HTTPS (or the Windows desktop app). In Windows 11 Settings -> System -> Notifications, keep Banners enabled for your browser.')
+          : tr('In Windows 11 Settings -> System -> Notifications, keep Banners enabled for your browser or app so alerts pop on the bottom-right.')}
+      </p>
     </div>
   );
 }
