@@ -48,7 +48,8 @@ Always pass \`layout: "..."\` (NOT \`type\`). Never put 2 identical visual layou
 
 ## Step 4 — Mandatory Design QA & Chat Delivery Loop
 1. Read the \`DESIGN CHECK\` output returned by \`make_slides\`. If ANY slide is flagged bare, repetitive, text-heavy, or missing a picture, call \`read_slides\`, improve the weak slides (split dense points, swap \`bullets\` to \`split\`/\`comparison\`/\`timeline\`/\`cards\`/\`stats\`, add \`image.query\` or \`source\`), and call \`make_slides({ revise_file_id })\` BEFORE giving your final answer.
-2. **Delivery Rule**: \`make_slides\` saves AND publishes the \`.pptx\` directly into the chat Library as \`[file:<id>]\`. It does NOT write a file into \`/workspaces\`. **NEVER** run \`find\`/\`ls\`/\`shell\` looking for the \`.pptx\`, **NEVER** call \`share_file\`, and **NEVER** install or run \`python-pptx\`/\`pptxgenjs\` — simply write \`[file:<id>]\` directly in your reply to show the interactive deck preview and download card!
+2. **Visual QA (when \`understand_image\` is available)**: Call \`read_slides({ file_id, render_images: true })\` to render LibreOffice PNGs (grid or \`slide_numbers\`) and inspect them once with \`understand_image\` for text overflow, overlapping elements, Hebrew RTL alignment, contrast, or bad photo crops. Fix anything broken with one \`make_slides({ revise_file_id })\` pass.
+3. **Delivery Rule**: \`make_slides\` saves AND publishes the \`.pptx\` directly into the chat Library as \`[file:<id>]\`. It does NOT write a file into \`/workspaces\`. **NEVER** run \`find\`/\`ls\`/\`shell\` looking for the \`.pptx\`, **NEVER** call \`share_file\`, and **NEVER** install or run \`python-pptx\`/\`pptxgenjs\` — simply write \`[file:<id>]\` directly in your reply to show the interactive deck preview and download card!
 
 ## Never
 - Search disk for \`.pptx\` files created by \`make_slides\`, call \`share_file\` on a \`file_...\` ID, or write raw Python/JS pptxgenjs shell scripts.

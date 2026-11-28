@@ -376,4 +376,43 @@ describe('designed deck layouts', () => {
     expect(shareRes).toContain(`Already shared in the chat Library as [file:${fid}]`);
     await built.app.close();
   });
+
+  it('read_slides supports render_images gracefully when disabled and saves visual QA PNGs when rendered', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-slide-render-')); dirs.push(dir);
+    const built = await buildApp({ dataDir: dir, startScheduler: false, serveWeb: false });
+    await built.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'asaf', password: pw('owner') } });
+    const agent = built.store.listAgents()[0]!;
+    const session = built.store.createSession({ agentId: agent.id, ownerId: agent.ownerId });
+    const ctx = { agent, store: built.store, sessionId: session.id, signal: new AbortController().signal, workspace: dir, depth: 0 } as unknown as ToolContext;
+
+    const prevFlag = process.env.LA_NO_SLIDE_RENDER;
+    process.env.LA_NO_SLIDE_RENDER = '1';
+    try {
+      const [make, read] = slidesTools({ dataDir: dir });
+      const out = await make!.execute({ deck: { title: 'QA Deck', lang: 'en', slides: [{ layout: 'title', title: 'QA', source: 'Internal' }, { layout: 'bullets', title: 'Body', bullets: ['Item 1'], source: 'Internal' }] } }, ctx);
+      const deckId = /\[file:(file_[a-z0-9]+)\]/.exec(out)![1]!;
+      const unavailable = await read!.execute({ file_id: deckId, render_images: true }, ctx);
+      expect(unavailable).toContain('unavailable');
+    } finally {
+      if (prevFlag === undefined) delete process.env.LA_NO_SLIDE_RENDER;
+      else process.env.LA_NO_SLIDE_RENDER = prevFlag;
+    }
+
+    const previewDir = path.join(dir, 'previews', 'fake');
+    fs.mkdirSync(previewDir, { recursive: true });
+    const p1 = path.join(previewDir, 's-1.png');
+    const p2 = path.join(previewDir, 's-2.png');
+    fs.writeFileSync(p1, mockPng('slide1', 640, 360));
+    fs.writeFileSync(p2, mockPng('slide2', 640, 360));
+
+    const [make2, read2] = slidesTools({ dataDir: dir, renderSlides: async () => [p1, p2] });
+    const out2 = await make2!.execute({ deck: { title: 'QA Deck 2', lang: 'en', slides: [{ layout: 'title', title: 'QA 2', source: 'Internal' }, { layout: 'bullets', title: 'Body 2', bullets: ['Item 1'], source: 'Internal' }] } }, ctx);
+    const deckId2 = /\[file:(file_[a-z0-9]+)\]/.exec(out2)![1]!;
+    const rendered = await read2!.execute({ file_id: deckId2, render_images: true, slide_numbers: [1, 2] }, ctx);
+    expect(rendered).toContain('Visual QA preview(s)');
+    expect(rendered).toContain('Slide 1: [file:');
+    expect(rendered).toContain('Slide 2: [file:');
+    expect(rendered).toContain('understand_image');
+    await built.app.close();
+  });
 });

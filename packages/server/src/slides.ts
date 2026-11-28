@@ -571,6 +571,8 @@ export interface SlideDeps {
   image?: (prompt: string, ctx: ImageCtx) => Promise<{ fileId: string }>;
   /** Find a real photo or diagram on the web (Wikimedia Commons / SearXNG) from short English search words. */
   photo?: (query: string, ctx: ImageCtx) => Promise<{ fileId: string }>;
+  /** Optional slide PNG renderer override (defaults to LibreOffice + pdftoppm). */
+  renderSlides?: (dataDir: string, fileId: string, pptx: string) => Promise<string[]>;
 }
 
 async function loadImages(store: Store, deps: SlideDeps, spec: DeckSpec, ctx: ImageCtx, notes: string[]) {
@@ -629,13 +631,22 @@ export function slidesTools(deps: SlideDeps): Tool[] {
         imageQueries: spec.slides.map((slide) => slide.image?.query).filter(Boolean),
         lint,
       }, 'slides');
-      return `Saved and published to the chat Library as [file:${file.id}] (${spec.slides.length} slides, ${rtl ? 'Hebrew, right-to-left' : 'left-to-right'}, font ${spec.font}${images.size ? `, ${images.size} of ${spec.slides.length} slides with a picture` : ', no pictures'}). ALREADY SHARED — do NOT search disk with shell/find, do NOT call share_file, and do NOT rebuild with python-pptx/pptxgenjs. ${notes.join(' ')}${lint.length ? ` DESIGN CHECK - fix before replying (call make_slides again with revise_file_id="${file.id}"): ${lint.join(' ')}` : ' Design check passed.'} Include [file:${file.id}] directly in your reply so the preview and download card appear in chat.`;
+      return `Saved and published to the chat Library as [file:${file.id}] (${spec.slides.length} slides, ${rtl ? 'Hebrew, right-to-left' : 'left-to-right'}, font ${spec.font}${images.size ? `, ${images.size} of ${spec.slides.length} slides with a picture` : ', no pictures'}). ALREADY SHARED — do NOT search disk with shell/find, do NOT call share_file, and do NOT rebuild with python-pptx/pptxgenjs. ${notes.join(' ')}${lint.length ? ` DESIGN CHECK - fix before replying (call make_slides again with revise_file_id="${file.id}"): ${lint.join(' ')}` : ' Design check passed.'}${canRenderSlides() ? ` Visual QA ready: call read_slides({ file_id: "${file.id}", render_images: true }) and inspect the rendered PNGs with understand_image to catch clipping or layout issues.` : ''} Include [file:${file.id}] directly in your reply so the preview and download card appear in chat.`;
     },
   };
   const read: Tool = {
     name: 'read_slides',
-    description: 'Read a .pptx deck: returns the JSON spec for decks made with make_slides (edit it and call make_slides with revise_file_id), or the slide text and notes for other decks.',
-    parameters: { type: 'object', properties: { file_id: { type: 'string' } }, required: ['file_id'], additionalProperties: false },
+    description: 'Read a .pptx deck or render its slides to PNG images for visual QA. Normally returns the JSON spec (edit and pass to make_slides with revise_file_id) or slide text. Set render_images: true (with optional slide_numbers, e.g. [1, 4]) to render PNGs in LibreOffice and save [file:<id>] previews you can inspect with understand_image.',
+    parameters: {
+      type: 'object',
+      properties: {
+        file_id: { type: 'string' },
+        render_images: { type: 'boolean', description: 'Optional. When true, renders slide PNGs (contact sheets by default, or specific slide_numbers) and saves them to the Library for visual inspection with understand_image.' },
+        slide_numbers: { type: 'array', items: { type: 'integer' }, description: 'Optional 1-based slide numbers (up to 6) to render at full size when render_images is true.' },
+      },
+      required: ['file_id'],
+      additionalProperties: false,
+    },
     mutates: () => false,
     approval: () => null,
     async execute(args, ctx) {
@@ -643,7 +654,71 @@ export function slidesTools(deps: SlideDeps): Tool[] {
       const file = getFile(ctx.store, id);
       const ownerId = ctx.agent.ownerId || OWNER_ID;
       if (!file || (file.ownerId && file.ownerId !== ownerId && ownerId !== OWNER_ID)) return 'File not found.';
-      const bytes = fs.readFileSync(filePath(ctx.store, deps.dataDir, id)!);
+      const pptxPath = filePath(ctx.store, deps.dataDir, id)!;
+      if (args.render_images === true) {
+        const renderer = deps.renderSlides ?? renderSlides;
+        const pages = await renderer(deps.dataDir, id, pptxPath);
+        if (!pages.length) {
+          return 'Slide image rendering is unavailable in this environment (LibreOffice/pdftoppm not found). Rely on the text spec and DESIGN CHECK instead.';
+        }
+        const reqNums = Array.isArray(args.slide_numbers)
+          ? [...new Set(args.slide_numbers.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 1 && n <= pages.length))].slice(0, 6)
+          : [];
+        const savedRefs: { ref: string; label: string }[] = [];
+        const deckBase = file.name.replace(/\.pptx$/i, '').slice(0, 48);
+        if (reqNums.length) {
+          for (const n of reqNums) {
+            const saved = saveFile(ctx.store, deps.dataDir, {
+              name: `${deckBase}-slide-${n}.png`,
+              bytes: fs.readFileSync(pages[n - 1]!),
+              mime: 'image/png',
+              sessionId: ctx.sessionId ?? null,
+              agentId: ctx.agent.id,
+              source: 'agent',
+              ownerId,
+            });
+            savedRefs.push({ ref: `[file:${saved.id}]`, label: `Slide ${n}` });
+          }
+        } else {
+          const previewDir = path.dirname(pages[0]!);
+          const capped = pages.slice(0, 12);
+          for (let offset = 0; offset < capped.length; offset += 6) {
+            const chunk = capped.slice(offset, offset + 6);
+            const sheetNum = Math.floor(offset / 6) + 1;
+            const sheetPath = path.join(previewDir, `qa-sheet-${sheetNum}.png`);
+            if (chunk.length > 1 && await buildSlideContactSheet(chunk, sheetPath)) {
+              const saved = saveFile(ctx.store, deps.dataDir, {
+                name: `${deckBase}-qa-${offset + 1}-${offset + chunk.length}.png`,
+                bytes: fs.readFileSync(sheetPath),
+                mime: 'image/png',
+                sessionId: ctx.sessionId ?? null,
+                agentId: ctx.agent.id,
+                source: 'agent',
+                ownerId,
+              });
+              savedRefs.push({ ref: `[file:${saved.id}]`, label: `Slides ${offset + 1}-${offset + chunk.length} grid` });
+            } else {
+              for (const [idx, pngPath] of chunk.slice(0, 4).entries()) {
+                const n = offset + idx + 1;
+                const saved = saveFile(ctx.store, deps.dataDir, {
+                  name: `${deckBase}-slide-${n}.png`,
+                  bytes: fs.readFileSync(pngPath),
+                  mime: 'image/png',
+                  sessionId: ctx.sessionId ?? null,
+                  agentId: ctx.agent.id,
+                  source: 'agent',
+                  ownerId,
+                });
+                savedRefs.push({ ref: `[file:${saved.id}]`, label: `Slide ${n}` });
+              }
+              break;
+            }
+          }
+        }
+        const summary = savedRefs.map((r) => `${r.label}: ${r.ref}`).join(', ');
+        return `Rendered ${pages.length} total slide(s) in ${file.name}. Visual QA preview(s): ${summary}. Call understand_image({ file_id: "${/file_[a-z0-9]+/i.exec(savedRefs[0]?.ref || '')?.[0] ?? ''}", prompt: "Check slide layout, Hebrew RTL alignment, text clipping/overlap, contrast, and image framing." }) to inspect visually, then fix any issues with make_slides({ revise_file_id: "${id}" }).`;
+      }
+      const bytes = fs.readFileSync(pptxPath);
       const spec = await readDeckSpec(bytes);
       if (spec) return `Deck spec (edit and pass to make_slides with revise_file_id="${id}"):\n${JSON.stringify(spec, null, 1)}`;
       const slides = await readDeckText(bytes);
@@ -734,17 +809,38 @@ export async function renderSlides(dataDir: string, fileId: string, pptx: string
     fs.mkdirSync(dir, { recursive: true });
     const input = path.join(dir, 'deck.pptx');
     fs.copyFileSync(pptx, input);
-    await run(which('soffice') ? 'soffice' : 'libreoffice', ['--headless', '--norestore', '--convert-to', 'pdf', '--outdir', dir, input]);
-    await run('pdftoppm', ['-r', '60', '-png', path.join(dir, 'deck.pdf'), path.join(dir, 's')]);
+    await run(which('soffice') ? 'soffice' : 'libreoffice', [`-env:UserInstallation=file://${path.join(dir, 'lo-profile')}`, '--headless', '--norestore', '--convert-to', 'pdf', '--outdir', dir, input]);
+    await run('pdftoppm', ['-r', '96', '-png', path.join(dir, 'deck.pdf'), path.join(dir, 's')]);
     for (const name of fs.readdirSync(dir)) {
       const match = /^s-0*(\d+)\.png$/.exec(name);
       if (match && name !== `s-${match[1]}.png`) fs.renameSync(path.join(dir, name), path.join(dir, `s-${match[1]}.png`));
-      if (!/\.png$/.test(name)) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+      if (!/^s-\d+\.png$/.test(name) && !/^qa-sheet-\d+\.png$/.test(name)) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
     }
     return list();
   })().finally(() => rendering.delete(fileId));
   rendering.set(fileId, job);
   return job;
+}
+
+/** Stitch up to 6 rendered slide PNGs into one contact sheet via ffmpeg for fast vision QA. */
+export async function buildSlideContactSheet(pngPaths: string[], outPath: string): Promise<boolean> {
+  const inputs = pngPaths.slice(0, 6);
+  if (!inputs.length || !which('ffmpeg')) return false;
+  const cols = inputs.length <= 2 ? inputs.length : inputs.length <= 4 ? 2 : 3;
+  const rows = Math.ceil(inputs.length / cols);
+  const args: string[] = ['-y'];
+  for (const p of inputs) args.push('-i', p);
+  const scaleNodes = inputs.map((_, i) => `[${i}:v]scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2:color=0x1e293b,setsar=1[v${i}]`);
+  const concatInputs = inputs.map((_, i) => `[v${i}]`).join('');
+  const filter = `${scaleNodes.join(';')};${concatInputs}concat=n=${inputs.length}:v=1:a=0,tile=${cols}x${rows}:padding=8:margin=8:color=0x0f172a`;
+  args.push('-filter_complex', filter, '-frames:v', '1', outPath);
+  try {
+    const { execFile } = await import('node:child_process');
+    await new Promise<void>((resolve, reject) => execFile('ffmpeg', args, { timeout: 30_000 }, (err) => (err ? reject(err) : resolve())));
+    return fs.existsSync(outPath) && fs.statSync(outPath).size > 0;
+  } catch {
+    return false;
+  }
 }
 
 function draftFile(dataDir: string, id: string) {

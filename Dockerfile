@@ -6,7 +6,7 @@ COPY personas ./personas
 RUN npm ci && npm run build
 
 FROM node:22-bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates curl git ripgrep unzip libgomp1 chromium fonts-liberation fonts-dejavu-core ffmpeg && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates curl git ripgrep unzip libgomp1 chromium fonts-liberation fonts-dejavu-core fontconfig libreoffice-impress-nogui poppler-utils ffmpeg && rm -rf /var/lib/apt/lists/*
 # Install Obscura (~35 MB lightweight JS/stealth browser engine with CDP) alongside Chromium.
 RUN ARCH="$(dpkg --print-architecture)" \
  && case "$ARCH" in \
@@ -27,6 +27,10 @@ ENV DATA_DIR=/data
 ENV LA_HOST=0.0.0.0
 ENV LA_PORT=8787
 COPY --from=build /app /app
+# Register bundled Hebrew fonts (Heebo & Assistant) so headless LibreOffice renders Hebrew RTL accurately.
+RUN mkdir -p /usr/local/share/fonts/local-agent \
+ && cp /app/packages/server/assets/fonts/*.ttf /usr/local/share/fonts/local-agent/ \
+ && fc-cache -f
 EXPOSE 8787
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD node -e "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
