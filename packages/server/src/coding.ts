@@ -79,18 +79,134 @@ export function findClosestBlock(before: string, search: string): { startLine: n
   return { startLine: from + 1, endLine: to + 1, snippet };
 }
 
-export function applySearchReplace(before: string, search: string, replace: string): string {
-  if (!search) throw new Error('The search text is empty, and this file already exists. Pass a non-empty exact search block to replace, or call write_file with overwrite=true for a full rewrite.');
-  const at = before.indexOf(search);
-  if (at < 0) {
-    const closest = findClosestBlock(before, search);
-    if (closest) {
-      throw new Error(`That text was not found. Closest match is lines ${closest.startLine}-${closest.endLine}:\n${closest.snippet}\nCopy the exact lines from above and retry apply_patch.`);
+function stripLineNumbersIfAll(block: string): string | null {
+  const lines = block.split(/\r?\n/);
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  if (!nonEmpty.length || !nonEmpty.every((l) => /^\s*\d+:\s?/.test(l))) return null;
+  return lines.map((l) => l.replace(/^\s*\d+:\s?/, '')).join('\n');
+}
+
+function reindentBlock(block: string, searchSample: string, fileSample: string): string {
+  const sLead = (searchSample.match(/^([ \t]*)/) || ['', ''])[1]!;
+  const fLead = (fileSample.match(/^([ \t]*)/) || ['', ''])[1]!;
+  if (sLead === fLead) return block;
+  return block.split(/\r?\n/).map((line) => {
+    if (!line.trim()) return '';
+    if (sLead && line.startsWith(sLead)) return `${fLead}${line.slice(sLead.length)}`;
+    if (!sLead && fLead) return `${fLead}${line}`;
+    const diff = fLead.length - sLead.length;
+    if (diff > 0) return `${' '.repeat(diff)}${line}`;
+    const leadLen = (line.match(/^([ \t]*)/) || ['', ''])[1]!.length;
+    return line.slice(Math.min(leadLen, -diff));
+  }).join('\n');
+}
+
+function pickByStartLine<T>(items: T[], lineOf: (item: T) => number, startLine?: number): T | null {
+  if (startLine == null || items.length < 2) return null;
+  const ranked = items.map((item) => ({ item, dist: Math.abs(lineOf(item) - startLine) })).sort((a, b) => a.dist - b.dist);
+  if (ranked[0]!.dist <= 30 && ranked[0]!.dist < ranked[1]!.dist) return ranked[0]!.item;
+  return null;
+}
+
+export function applySearchReplace(
+  before: string,
+  search: string,
+  replace: string,
+  opts: { startLine?: number; endLine?: number; replaceAll?: boolean } = {},
+): string {
+  const eol = before.includes('\r\n') ? '\r\n' : '\n';
+  if (!search) {
+    if (opts.startLine != null) {
+      const lines = before.split(/\r?\n/);
+      const start = Math.floor(opts.startLine);
+      const end = Math.floor(opts.endLine ?? opts.startLine);
+      if (start < 1 || end < start || end > lines.length) {
+        throw new Error(`Invalid line range ${start}-${end} (file has ${lines.length} lines).`);
+      }
+      const repLines = replace === '' ? [] : replace.split(/\r?\n/);
+      return [...lines.slice(0, start - 1), ...repLines, ...lines.slice(end)].join(eol);
     }
-    throw new Error('That text was not found. Read the file and include a longer unique snippet.');
+    throw new Error('The search text is empty, and this file already exists. Pass a non-empty exact search block to replace, pass startLine/endLine, or call write_file with overwrite=true for a full rewrite.');
   }
-  if (before.indexOf(search, at + search.length) >= 0) throw new Error('That snippet matches more than once. Include more context.');
-  return `${before.slice(0, at)}${replace}${before.slice(at + search.length)}`;
+
+  const tryExact = (srcSearch: string, srcReplace: string): string | null => {
+    const hits: number[] = [];
+    let pos = before.indexOf(srcSearch);
+    while (pos >= 0) {
+      hits.push(pos);
+      pos = before.indexOf(srcSearch, pos + Math.max(1, srcSearch.length));
+    }
+    if (!hits.length) return null;
+    if (hits.length === 1) {
+      const at = hits[0]!;
+      return `${before.slice(0, at)}${srcReplace}${before.slice(at + srcSearch.length)}`;
+    }
+    if (opts.replaceAll) return before.split(srcSearch).join(srcReplace);
+    const picked = pickByStartLine(hits, (idx) => before.slice(0, idx).split('\n').length, opts.startLine);
+    if (picked != null) {
+      return `${before.slice(0, picked)}${srcReplace}${before.slice(picked + srcSearch.length)}`;
+    }
+    throw new Error('That snippet matches more than once. Include more context, pass startLine, or set replaceAll=true.');
+  };
+
+  // Layer 1: exact byte match
+  const exact = tryExact(search, replace);
+  if (exact != null) return exact;
+
+  // Layer 2: auto-strip accidental "N: " line-number prefixes copied from read_file
+  const strippedSearch = stripLineNumbersIfAll(search);
+  const strippedReplace = strippedSearch ? (stripLineNumbersIfAll(replace) ?? replace) : replace;
+  if (strippedSearch) {
+    const exactStripped = tryExact(strippedSearch, strippedReplace);
+    if (exactStripped != null) return exactStripped;
+  }
+
+  // Layer 3: Aider-style indentation/whitespace-tolerant contiguous line match
+  const effectiveSearch = strippedSearch ?? search;
+  const effectiveReplace = strippedReplace;
+  const searchLines = effectiveSearch.split(/\r?\n/);
+  const firstNonEmptyIdx = searchLines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmptyIdx >= 0) {
+    const fileLines = before.split(/\r?\n/);
+    const matchedStarts: number[] = [];
+    for (let i = 0; i <= fileLines.length - searchLines.length; i += 1) {
+      let ok = true;
+      for (let k = 0; k < searchLines.length; k += 1) {
+        if (fileLines[i + k]!.trim() !== searchLines[k]!.trim()) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) matchedStarts.push(i);
+    }
+    if (matchedStarts.length > 0) {
+      const replaceAtIndices = (indices: number[]) => {
+        const out = fileLines.slice();
+        for (const startIdx of [...indices].sort((a, b) => b - a)) {
+          const adjusted = reindentBlock(
+            effectiveReplace,
+            searchLines[firstNonEmptyIdx]!,
+            out[startIdx + firstNonEmptyIdx]!,
+          );
+          const repLines = adjusted === '' ? [] : adjusted.split(/\r?\n/);
+          out.splice(startIdx, searchLines.length, ...repLines);
+        }
+        return out.join(eol);
+      };
+      if (matchedStarts.length === 1) return replaceAtIndices(matchedStarts);
+      if (opts.replaceAll) return replaceAtIndices(matchedStarts);
+      const picked = pickByStartLine(matchedStarts, (i) => i + 1, opts.startLine);
+      if (picked != null) return replaceAtIndices([picked]);
+      throw new Error('That snippet matches more than once. Include more context, pass startLine, or set replaceAll=true.');
+    }
+  }
+
+  // Layer 4: closest-block diagnostic for clean retry
+  const closest = findClosestBlock(before, effectiveSearch);
+  if (closest) {
+    throw new Error(`That text was not found. Closest match is lines ${closest.startLine}-${closest.endLine}:\n${closest.snippet}\nCopy the exact lines from above and retry apply_patch.`);
+  }
+  throw new Error('That text was not found. Read the file and include a longer unique snippet.');
 }
 
 export function replacePlan(store: Store, sessionId: string, items: string[], runId?: string | null) {
@@ -400,10 +516,27 @@ export const CODING_TOOLS: Tool[] = [
   },
   {
     name: 'apply_patch',
-    description: 'Apply a search-and-replace edit (preferred over write_file for existing files >100 lines; keep search/replace blocks small and exact). A checkpoint of the previous bytes is stored first so the batch can be reverted.',
+    description: 'Apply one or multiple edits atomically in one call (preferred over write_file for existing files). Batch multiple edits to the same file or across files with edits: [{ path?, search?, replace, startLine?, endLine?, replaceAll? }] instead of separate calls per edit. Supports exact search/replace, indentation-tolerant matching, or 1-based startLine/endLine replacement.',
     parameters: obj({
-      edits: { type: 'array', items: { type: 'object' } },
+      edits: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            path: { type: 'string' },
+            search: { type: 'string' },
+            replace: { type: 'string' },
+            startLine: { type: 'number' },
+            endLine: { type: 'number' },
+            replaceAll: { type: 'boolean' },
+          },
+          required: ['replace'],
+        },
+      },
       path: { type: 'string' }, search: { type: 'string' }, replace: { type: 'string' },
+      startLine: { type: 'number', description: 'Optional 1-based line number (replaces lines startLine..endLine when search is empty, or disambiguates repeated search).' },
+      endLine: { type: 'number', description: 'Optional 1-based ending line (inclusive) when replacing a line range.' },
+      replaceAll: { type: 'boolean', description: 'When true, replace every matching occurrence of search.' },
       why: { type: 'string', description: 'Optional 3-8 word intent shown in the step log.' },
     }),
     mutates: () => true,
@@ -420,26 +553,46 @@ export const CODING_TOOLS: Tool[] = [
     async execute(args, ctx) {
       if (!ctx.sessionId) throw new Error('No session.');
       const edits = editsOf(args);
-      const files: { path: string; root: string; before: string | null; after: string }[] = [];
-      const diffs: string[] = [];
+      const fileStates = new Map<string, { path: string; display: string; root: string; initial: string | null; current: string; anchors: number[] }>();
       for (const edit of edits) {
         const allowed = allowedRoot(ctx, edit.path);
         if (!allowed?.write) throw new Error(`Cannot write ${edit.path}.`);
         const full = allowed.full;
         if (!isInside(allowed.root, full)) throw new Error('Path escapes the project.');
-        let before: string | null = null;
-        try { before = await fs.readFile(full, 'utf8'); } catch { before = null; }
-        const after = before == null ? edit.replace : applySearchReplace(before, edit.search, edit.replace);
-        files.push({ path: full, root: allowed.root, before, after });
-        diffs.push(lineDiff(path.relative(ctx.workspace, full), before ?? '', after));
+        let state = fileStates.get(full);
+        if (!state) {
+          let initial: string | null = null;
+          try { initial = await fs.readFile(full, 'utf8'); } catch { initial = null; }
+          state = { path: full, display: edit.path, root: allowed.root, initial, current: initial ?? '', anchors: [] };
+          fileStates.set(full, state);
+        }
+        const before = state.current;
+        const after = state.initial == null && state.current === '' && !edit.search && edit.startLine == null
+          ? edit.replace
+          : applySearchReplace(before, edit.search, edit.replace, {
+              startLine: edit.startLine,
+              endLine: edit.endLine,
+              replaceAll: edit.replaceAll,
+            });
+        state.current = after;
+        const anchor = firstChangedLine(before, after, edit.startLine);
+        if (anchor > 0) state.anchors.push(anchor);
       }
+      const files = [...fileStates.values()];
+      const diffs = files.map((file) => lineDiff(path.relative(ctx.workspace, file.path), file.initial ?? '', file.current));
       const id = nid('edit');
       ctx.store.db.prepare('INSERT INTO edit_batches (id, session_id, run_id, label, files, diff, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-        id, ctx.sessionId, ctx.runId ?? null, edits.map((edit) => edit.path).join(', '), JSON.stringify(files.map(({ path: file, before }) => ({ path: file, before }))), diffs.join('\n'), now(),
+        id,
+        ctx.sessionId,
+        ctx.runId ?? null,
+        files.map((file) => file.display).join(', '),
+        JSON.stringify(files.map(({ path: file, initial }) => ({ path: file, before: initial }))),
+        diffs.join('\n'),
+        now(),
       );
       for (const file of files) {
         await fs.mkdir(path.dirname(file.path), { recursive: true });
-        await fs.writeFile(file.path, file.after, 'utf8');
+        await fs.writeFile(file.path, file.current, 'utf8');
       }
       const diag = await runPostEditDiagnostics(files.map((file) => file.path), {
         workspace: ctx.workspace,
@@ -447,7 +600,11 @@ export const CODING_TOOLS: Tool[] = [
         workbench: ctx.workbench,
         enabled: ctx.autoDiagnostics,
       }).catch(() => '');
-      return `Checkpoint ${id}\n${diffs.join('\n')}${diag}`;
+      const contextNotes = files
+        .map((file) => formatPostEditContext(file.display, file.current, file.anchors))
+        .filter(Boolean)
+        .join('\n');
+      return `Checkpoint ${id}\n${diffs.join('\n')}${contextNotes ? `\n\n${contextNotes}` : ''}${diag}`;
     },
   },
   {
@@ -611,11 +768,62 @@ async function onceEffect(ctx: ToolContext, action: string, run: () => Promise<s
   return result;
 }
 
-function editsOf(args: Record<string, unknown>): { path: string; search: string; replace: string }[] {
-  if (Array.isArray(args.edits)) {
-    return (args.edits as Record<string, unknown>[]).map((edit) => ({ path: String(edit.path || ''), search: String(edit.search || ''), replace: String(edit.replace ?? '') }));
+function firstChangedLine(before: string, after: string, fallback?: number): number {
+  const a = before.split(/\r?\n/);
+  const b = after.split(/\r?\n/);
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i += 1;
+  if (i < b.length || i < a.length) return Math.max(1, Math.min(b.length || 1, i + 1));
+  return fallback && fallback > 0 ? fallback : 1;
+}
+
+function formatPostEditContext(display: string, content: string, anchors: number[]): string {
+  const lines = content.split(/\r?\n/);
+  if (!lines.length || !anchors.length) return '';
+  const shown = new Set<number>();
+  const picked: number[] = [];
+  for (const anchor of anchors.slice(0, 3)) {
+    const from = Math.max(1, anchor - 2);
+    const to = Math.min(lines.length, anchor + 3);
+    for (let ln = from; ln <= to; ln += 1) {
+      if (shown.has(ln) || picked.length >= 20) continue;
+      shown.add(ln);
+      picked.push(ln);
+    }
   }
-  return [{ path: String(args.path || ''), search: String(args.search || ''), replace: String(args.replace ?? '') }];
+  picked.sort((a, b) => a - b);
+  return `Updated ${display} (${lines.length} lines):\n${picked.map((ln) => `${ln}: ${lines[ln - 1] ?? ''}`).join('\n')}`;
+}
+
+interface ParsedEdit {
+  path: string;
+  search: string;
+  replace: string;
+  startLine?: number;
+  endLine?: number;
+  replaceAll?: boolean;
+}
+
+function editsOf(args: Record<string, unknown>): ParsedEdit[] {
+  const outerPath = typeof args.path === 'string' ? args.path : '';
+  if (Array.isArray(args.edits)) {
+    return (args.edits as Record<string, unknown>[]).map((edit) => ({
+      path: String(edit.path || outerPath || ''),
+      search: String(edit.search ?? ''),
+      replace: String(edit.replace ?? ''),
+      startLine: edit.startLine != null ? Number(edit.startLine) : undefined,
+      endLine: edit.endLine != null ? Number(edit.endLine) : undefined,
+      replaceAll: Boolean(edit.replaceAll),
+    }));
+  }
+  return [{
+    path: outerPath,
+    search: String(args.search ?? ''),
+    replace: String(args.replace ?? ''),
+    startLine: args.startLine != null ? Number(args.startLine) : undefined,
+    endLine: args.endLine != null ? Number(args.endLine) : undefined,
+    replaceAll: Boolean(args.replaceAll),
+  }];
 }
 
 const GREP_SKIP_EXT = /\.(?:db|sqlite3?|db-wal|db-shm|png|jpe?g|webp|gif|ico|bmp|pdf|zip|gz|tar|tgz|7z|wasm|gguf|bin|exe|dll|so|dylib|mp4|mp3|wav|ogg|woff2?|ttf|eot|pptx?|xlsx?|docx?)$/i;
@@ -649,7 +857,7 @@ interface GrepOpts { include?: string; ignoreCase?: boolean; context?: number; f
 export async function runGrep(root: string, pattern: string, opts: GrepOpts = {}): Promise<string> {
   const limit = Math.max(1, Math.min(80, opts.limit ?? 40));
   const ignoreCase = opts.ignoreCase !== false;
-  const context = Math.max(0, Math.min(2, opts.context ?? 0));
+  const context = Math.max(0, Math.min(10, opts.context ?? 0));
   const filesOnly = Boolean(opts.filesOnly);
   const st = await fs.stat(root).catch(() => null);
   const isFile = Boolean(st?.isFile());
@@ -712,7 +920,7 @@ function tryRipgrep(root: string, pattern: string, opts: Required<Pick<GrepOpts,
 async function walkGrep(root: string, pattern: string, opts: GrepOpts & { isFile?: boolean } = {}): Promise<string> {
   const limit = Math.max(1, Math.min(80, opts.limit ?? 40));
   const ignoreCase = opts.ignoreCase !== false;
-  const context = Math.max(0, Math.min(2, opts.context ?? 0));
+  const context = Math.max(0, Math.min(10, opts.context ?? 0));
   const filesOnly = Boolean(opts.filesOnly);
   const regex = new RegExp(pattern, ignoreCase ? 'i' : '');
   const hits: string[] = [];

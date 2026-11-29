@@ -347,11 +347,23 @@ export const BUILTIN_TOOLS: Tool[] = [
   },
   {
     name: 'read_file',
-    description: 'Read a text file (up to 1 MB; slices cap at 400 lines / 16,000 chars per call). Prefix with project label if needed, pass startLine/endLine (1-based) to page through large files, or outlineOnly=true to view headings/symbols first.',
+    description: 'Read a text file with 1-based line numbers (N: ...; up to 1 MB; slices cap at 400 lines / 16,000 chars per call). Prefix with project label if needed, pass startLine/endLine or ranges: [{ startLine, endLine }, ...] to inspect several error locations in one call, or outlineOnly=true to view headings/symbols first.',
     parameters: obj({
       path: { type: 'string' },
       startLine: { type: 'number', description: 'Optional 1-based starting line.' },
       endLine: { type: 'number', description: 'Optional 1-based ending line (inclusive).' },
+      ranges: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            startLine: { type: 'number', description: '1-based starting line.' },
+            endLine: { type: 'number', description: 'Optional 1-based ending line (inclusive).' },
+          },
+          required: ['startLine'],
+        },
+        description: 'Optional list of up to 8 line windows to read in one call (ideal for jump-to-lint/error lines).',
+      },
       outlineOnly: { type: 'boolean', description: 'When true, return only line count and section/symbol outline.' },
     }, ['path']),
     mutates: () => false,
@@ -372,6 +384,18 @@ export const BUILTIN_TOOLS: Tool[] = [
       if (args.outlineOnly) {
         return `File ${args.path} (${lines.length} lines, ${stat.size} bytes):\n${outline ? `Outline:\n${outline}` : '(no outline headings or declarations detected)'}`;
       }
+      if (Array.isArray(args.ranges) && args.ranges.length > 0) {
+        const windows = (args.ranges as Array<{ startLine?: unknown; endLine?: unknown }>).slice(0, 8);
+        const perWindowCap = Math.max(1200, Math.floor(READ_FILE_MAX_CHARS / windows.length));
+        const sections: string[] = [];
+        for (const win of windows) {
+          const start = Math.max(1, Math.min(lines.length, Math.floor(Number(win?.startLine || 1))));
+          const end = Math.min(lines.length, Math.max(start, Math.floor(Number(win?.endLine || start + 39))));
+          const slice = boundedLineSlice(lines, start - 1, end - 1, perWindowCap);
+          sections.push(`Lines ${start}-${slice.endLine} of ${lines.length}:\n${slice.body}`);
+        }
+        return sections.join('\n---\n');
+      }
       const hasRange = args.startLine != null || args.endLine != null;
       if (hasRange) {
         const start = Math.max(1, Math.floor(Number(args.startLine || 1)));
@@ -385,7 +409,9 @@ export const BUILTIN_TOOLS: Tool[] = [
         const slice = boundedLineSlice(lines, 0, Math.max(0, maxIdx));
         return `Lines 1-${slice.endLine} of ${lines.length} (truncated — pass startLine=${slice.endLine + 1} to read more):\n${slice.body}${outline ? `\n\nOutline:\n${outline}` : ''}`;
       }
-      return raw;
+      if (lines.length <= 1) return raw;
+      const slice = boundedLineSlice(lines, 0, Math.max(0, lines.length - 1));
+      return `Lines 1-${slice.endLine} of ${lines.length}:\n${slice.body}`;
     },
   },
   {

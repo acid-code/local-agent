@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Bus } from '../src/bus.js';
 import { Store } from '../src/db.js';
 import { DockerCtl } from '../src/docker.js';
-import { CODING_TOOLS, applySearchReplace, findClosestBlock, runGrep, walkNames } from '../src/coding.js';
+import { CODING_TOOLS, applySearchReplace, findClosestBlock, revertBatch, runGrep, walkNames } from '../src/coding.js';
 import { BUILTIN_TOOLS, READ_FILE_MAX_CHARS, extractFileOutline, setFocusTool } from '../src/tools.js';
 import { groupWork, type WorkMessage } from '../../web/src/lib/work-steps.js';
 
@@ -155,6 +155,78 @@ describe('wave 1 tools & visibility', () => {
       if (grouped?.kind === 'work') {
         expect(grouped.rows[0]).toMatchObject({ type: 'step', why: 'Verify server test suite' });
       }
+    } finally {
+      store.close();
+    }
+  });
+
+  it('numbers short reads, supports multi-range reads, atomic multi-hunk apply_patch, Aider matching, and context > 2 in grep', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-w1-multi-'));
+    dirs.push(dir);
+    const { store, ctx } = makeCtx(dir);
+    try {
+      const readTool = BUILTIN_TOOLS.find((t) => t.name === 'read_file')!;
+      const patchTool = CODING_TOOLS.find((t) => t.name === 'apply_patch')!;
+
+      const filePath = path.join(dir, 'sample.ts');
+      const original = [
+        'import { a } from "x";',
+        'import { unused } from "y";',
+        'export function alpha() {',
+        '  const flag = oldName;',
+        '  return flag;',
+        '}',
+        '// line 7',
+        '// line 8',
+        '// line 9',
+        'export function beta() {',
+        '  const flag = oldName;',
+        '  return flag + 1;',
+        '}',
+      ].join('\n');
+      fs.writeFileSync(filePath, original, 'utf8');
+
+      const numbered = await readTool.execute({ path: 'sample.ts' }, ctx);
+      expect(numbered).toContain('Lines 1-13 of 13:\n1: import { a } from "x";');
+      expect(numbered).toContain('10: export function beta() {');
+
+      const multiRead = await readTool.execute({ path: 'sample.ts', ranges: [{ startLine: 1, endLine: 2 }, { startLine: 10, endLine: 12 }] }, ctx);
+      expect(multiRead).toContain('Lines 1-2 of 13:');
+      expect(multiRead).toContain('Lines 10-12 of 13:');
+      expect(multiRead).not.toContain('7: // line 7');
+
+      const grepOut = await runGrep(dir, 'line 7', { context: 5 });
+      expect(grepOut).toContain('sample.ts-2-');
+      expect(grepOut).toContain('sample.ts-12-');
+
+      // Copied line numbers + wrong indentation + startLine disambiguation + replaceAll + line-range removal in one atomic batch:
+      const res = await patchTool.execute({
+        path: 'sample.ts',
+        edits: [
+          { startLine: 2, endLine: 2, replace: '' },
+          { search: '1: import { a } from "x";', replace: 'import { a, b } from "x";' },
+          { search: 'const flag = oldName;', replace: 'const flag = disambiguated;', startLine: 3 },
+          { search: '    return flag + 1;', replace: '    return flag + 2;' },
+        ],
+      }, ctx);
+      expect(res).toContain('Checkpoint ');
+      expect(res).toContain('Updated sample.ts');
+
+      const edited = fs.readFileSync(filePath, 'utf8');
+      expect(edited).not.toContain('unused');
+      expect(edited).toContain('import { a, b } from "x";');
+      expect(edited).toContain('const flag = disambiguated;');
+      expect(edited).toContain('  return flag + 2;');
+      expect(edited).toContain('  const flag = oldName;');
+
+      // replaceAll works cleanly in one shot too:
+      const allReplaced = applySearchReplace(edited, 'flag', 'val', { replaceAll: true });
+      expect(allReplaced).not.toContain('flag');
+
+      // Entire atomic multi-hunk batch reverts back to exact initial bytes:
+      const batchId = res.match(/^Checkpoint\s+(edit_\S+)/m)![1]!;
+      await revertBatch(store, batchId);
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(original);
     } finally {
       store.close();
     }

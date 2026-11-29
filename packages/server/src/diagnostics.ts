@@ -100,14 +100,34 @@ export async function runPostEditDiagnostics(files: string[], opts: PostEditDiag
   const unique = [...new Set(files.map((file) => path.resolve(file)))];
   const issues: string[] = [];
   const tsGroups = new Map<string, { tsconfigPath: string; stopRoot: string; files: string[] }>();
+  const eslintGroups = new Map<string, { eslintBin: string; projectDir: string; files: string[] }>();
   const quickTimeout = Math.min(opts.timeoutMs ?? 4000, 4000);
   const tscTimeout = opts.timeoutMs ?? 8000;
+  const ESLINT_CONFIG_NAMES = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', '.eslintrc.json', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.yml', '.eslintrc'];
+  const ESLINT_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 
   for (const file of unique) {
     if (issues.length >= MAX_LINES) break;
     const stopRoot = stopRootFor(file, opts.workspace, opts.root, opts.roots);
     const rel = path.relative(stopRoot, file) || path.basename(file);
     const ext = path.extname(file).toLowerCase();
+
+    if (ESLINT_EXTS.has(ext)) {
+      try {
+        for (const cfgName of ESLINT_CONFIG_NAMES) {
+          const cfgPath = await findNearestUp(path.dirname(file), stopRoot, [cfgName]);
+          if (!cfgPath) continue;
+          const projectDir = path.dirname(cfgPath);
+          const eslintBin = await findNearestUp(projectDir, stopRoot, ['node_modules', '.bin', 'eslint']);
+          if (eslintBin) {
+            const existing = eslintGroups.get(projectDir);
+            if (existing) existing.files.push(file);
+            else eslintGroups.set(projectDir, { eslintBin, projectDir, files: [file] });
+          }
+          break;
+        }
+      } catch { /* ignore */ }
+    }
 
     if (ext === '.json') {
       try {
@@ -183,6 +203,20 @@ export async function runPostEditDiagnostics(files: string[], opts: PostEditDiag
         issues.push(...picked);
       }
     } catch { /* ignore tsc errors */ }
+  }
+
+  for (const [projectDir, group] of eslintGroups) {
+    if (issues.length >= MAX_LINES) break;
+    try {
+      const res = await execCheck(group.eslintBin, ['--quiet', '--no-color', '--format', 'compact', ...group.files], projectDir, quickTimeout);
+      if (!res.missing && res.code !== 0) {
+        const errLines = nonEmptyLines(`${res.stdout}\n${res.stderr}`)
+          .filter((line) => !/^\d+\s+problems?\s+\(/i.test(line))
+          .map((line) => (line.startsWith(`${projectDir}${path.sep}`) ? line.slice(projectDir.length + 1) : line))
+          .slice(0, 8);
+        issues.push(...errLines);
+      }
+    } catch { /* ignore eslint failure */ }
   }
 
   return formatLines(issues);
