@@ -498,7 +498,8 @@ export const BUILTIN_TOOLS: Tool[] = [
             SecurityOpt: ['no-new-privileges:true'],
             NetworkMode: 'none',
             Binds: [`${hostCwd}:/work`],
-            PidsLimit: 256,
+            PidsLimit: 1024,
+            Init: true,
           },
         }, shellTimeoutMs());
         ctx.computer?.recordShell({ runId: ctx.runId ?? null, persona: ctx.agent.name, command, output: result.output, code: result.code });

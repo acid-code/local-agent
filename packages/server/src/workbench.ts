@@ -7,12 +7,13 @@ import { rewriteSandboxCommand } from './tool-guidance.js';
 /**
  * One long-lived shared shell computer, `la-workbench`: installs and caches persist, network is on, and every persona's
  * shell runs in it with docker exec instead of a throwaway container per command. Workspaces mount at /workspaces.
- * It holds a 6 GB reservation in the shared RAM/GTT budget while it runs, and stops after it sits idle.
+ * It holds a reservation in the shared RAM/GTT budget while it runs, and stops after it sits idle.
  * LA_SHELL=ephemeral keeps the old per-command containers.
  */
 export const WORKBENCH_NAME = 'la-workbench';
-export const WORKBENCH_MEMORY_BYTES = 6 * GiB;
-/** Upfront RAM lease checked before starting la-workbench; Docker still enforces WORKBENCH_MEMORY_BYTES (6 GB) as a hard ceiling. */
+export const WORKBENCH_MEMORY_BYTES = 8 * GiB;
+export const WORKBENCH_PIDS_LIMIT = 2048;
+/** Upfront RAM lease checked before starting la-workbench; Docker still enforces WORKBENCH_MEMORY_BYTES (8 GB) as a hard ceiling. */
 export const workbenchLeaseBytes = () => Math.max(0.25, Number(process.env.LA_WORKBENCH_LEASE_GIB || 1)) * GiB;
 export const WORKBENCH_CACHE_VOLUMES = [
   'la-workbench-npm:/cache/npm',
@@ -78,6 +79,7 @@ export class Workbench {
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private cachedTools: WorkbenchTools = { node: null, python: null, uv: null };
   private toolsProbed = false;
+  private configChecked = false;
 
   constructor(
     private readonly docker: DockerCtl,
@@ -118,11 +120,22 @@ export class Workbench {
     }
   }
 
-  /** Start the container if needed, after the memory budget admits its 6 GB. Refuses immediately when memory doesn't fit. */
+  private async needsConfigRecreate(): Promise<boolean> {
+    if (typeof this.docker.inspect !== 'function') return false;
+    const info = await this.docker.inspect(WORKBENCH_NAME).catch(() => null);
+    const hc = (info as { HostConfig?: { PidsLimit?: number | null; Init?: boolean | null; Memory?: number | null } } | null)?.HostConfig;
+    if (!hc) return false;
+    if (typeof hc.PidsLimit === 'number' && hc.PidsLimit > 0 && hc.PidsLimit < WORKBENCH_PIDS_LIMIT) return true;
+    if (hc.Init !== true) return true;
+    if (typeof hc.Memory === 'number' && hc.Memory > 0 && hc.Memory < WORKBENCH_MEMORY_BYTES) return true;
+    return false;
+  }
+
+  /** Start the container if needed, after the memory budget admits its lease. Refuses immediately when memory doesn't fit. */
   async ensure(): Promise<void> {
     if (this.starting) return this.starting;
     const state = await this.docker.containerState(WORKBENCH_NAME).catch(() => null);
-    if (state?.state === 'running' && this.lease) return;
+    if (state?.state === 'running' && this.lease && this.configChecked) return;
     this.starting = (async () => {
       const memory = this.memory();
       if (!this.lease && memory) {
@@ -133,12 +146,10 @@ export class Workbench {
         }
         this.lease = await memory.admit(req);
       }
-      if (state?.state === 'running') {
-        void this.probeTools();
-        return;
-      }
-      if (state) {
-        await this.docker.start(state.id);
+      const needsRecreate = state ? await this.needsConfigRecreate() : false;
+      if (state && !needsRecreate) {
+        if (state.state !== 'running') await this.docker.start(state.id);
+        this.configChecked = true;
         void this.probeTools();
         return;
       }
@@ -151,6 +162,7 @@ export class Workbench {
       }
       await this.docker.startDetached({
         name: WORKBENCH_NAME,
+        replace: Boolean(state),
         Image: IMAGE(),
         Cmd: ['sleep', 'infinity'],
         Labels: { 'com.local-agent.role': 'sandbox', 'local-agent.role': 'workbench' },
@@ -166,7 +178,8 @@ export class Workbench {
         HostConfig: {
           Memory: WORKBENCH_MEMORY_BYTES,
           NanoCpus: 4_000_000_000,
-          PidsLimit: 200,
+          PidsLimit: WORKBENCH_PIDS_LIMIT,
+          Init: true,
           CapDrop: ['ALL'],
           CapAdd: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETGID', 'SETUID'],
           SecurityOpt: ['no-new-privileges:true'],
@@ -174,6 +187,7 @@ export class Workbench {
           RestartPolicy: { Name: 'no' },
         },
       });
+      this.configChecked = true;
       if (process.env.LA_WORKBENCH_BOOTSTRAP !== '0' && !process.env.VITEST) {
         void this.bootstrapTools().then(() => this.probeTools());
       } else {
@@ -238,6 +252,7 @@ export class Workbench {
     this.lease?.release();
     this.lease = null;
     this.toolsProbed = false;
+    this.configChecked = false;
   }
 
   async status(): Promise<WorkbenchStatus> {

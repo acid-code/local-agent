@@ -368,11 +368,17 @@ export class DockerCtl {
   /** docker exec into a running container; returns combined output and the exit code (124 with partial output on timeout). */
   async exec(name: string, cmd: string[], workingDir: string, timeoutMs = 5 * 60_000): Promise<{ output: string; code: number }> {
     const container = this.api().getContainer(name);
-    const exec = await container.exec({ Cmd: cmd, WorkingDir: workingDir, AttachStdout: true, AttachStderr: true });
+    const timeoutSecs = timeoutMs > 0 && Number.isFinite(timeoutMs) ? Math.max(1, Math.ceil(timeoutMs / 1000)) : 0;
+    const wrappedCmd = timeoutSecs > 0
+      ? ['sh', '-c', 't="$1"; shift; if command -v timeout >/dev/null 2>&1; then exec timeout -k 5 "$t" "$@"; else exec "$@"; fi', '_', String(timeoutSecs), ...cmd]
+      : cmd;
+    const exec = await container.exec({ Cmd: wrappedCmd, WorkingDir: workingDir, AttachStdout: true, AttachStderr: true });
+    const startedAt = Date.now();
     const stream = await exec.start({ hijack: true, stdin: false });
     const chunks: Buffer[] = [];
     let size = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const hostTimeoutMs = timeoutSecs > 0 ? timeoutMs + Math.min(7_000, Math.max(1_000, timeoutMs)) : timeoutMs;
     const finished = await Promise.race([
       new Promise<boolean>((resolve, reject) => {
         stream.on('data', (chunk: Buffer) => { if (size < 256_000) { chunks.push(chunk); size += chunk.length; } });
@@ -380,14 +386,19 @@ export class DockerCtl {
         stream.on('error', reject);
       }),
       new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => { stream.destroy(); resolve(false); }, timeoutMs);
+        timer = setTimeout(() => { stream.destroy(); resolve(false); }, hostTimeoutMs);
         timer.unref?.();
       }),
     ]).finally(() => clearTimeout(timer));
     const output = demux(Buffer.concat(chunks)).slice(0, 64_000);
     if (!finished) return { output: `${output}\n[timed out after ${Math.round(timeoutMs / 1000)}s and was stopped]`, code: 124 };
     const info = await exec.inspect();
-    return { output, code: info.ExitCode ?? 1 };
+    const code = info.ExitCode ?? 1;
+    const elapsedMs = Date.now() - startedAt;
+    if (timeoutSecs > 0 && (code === 124 || code === 137) && elapsedMs >= timeoutMs - 1_000) {
+      return { output: `${output}\n[timed out after ${Math.round(timeoutMs / 1000)}s and was stopped]`, code: 124 };
+    }
+    return { output, code };
   }
 
   /** One-shot docker stats: memory in use and limit, CPU percent. */

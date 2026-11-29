@@ -2,17 +2,19 @@ import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { riskOf } from '@local-agent/shared';
 import { GiB, MemoryBudget, type MemoryProbe } from '../src/memory.js';
 import {
   WORKBENCH_CACHE_VOLUMES,
   WORKBENCH_MEMORY_BYTES,
   WORKBENCH_NAME,
+  WORKBENCH_PIDS_LIMIT,
   Workbench,
   workbenchEnabled,
   wrapCommand,
 } from '../src/workbench.js';
-import type { DockerCtl } from '../src/docker.js';
+import { DockerCtl } from '../src/docker.js';
 
 function fakeDocker() {
   const execCalls: { name: string; cmd: string[]; cwd: string; timeoutMs: number }[] = [];
@@ -72,6 +74,8 @@ describe('shared workbench', () => {
     expect(startedSpecs).toHaveLength(1);
     expect(startedSpecs[0].name).toBe(WORKBENCH_NAME);
     expect(startedSpecs[0].HostConfig.Memory).toBe(WORKBENCH_MEMORY_BYTES);
+    expect(startedSpecs[0].HostConfig.PidsLimit).toBe(WORKBENCH_PIDS_LIMIT);
+    expect(startedSpecs[0].HostConfig.Init).toBe(true);
     for (const vol of WORKBENCH_CACHE_VOLUMES) {
       expect(startedSpecs[0].HostConfig.Binds).toContain(vol);
     }
@@ -181,5 +185,91 @@ describe('shared workbench', () => {
     const bgLease = await bgPromise;
     expect(order).toEqual(['chat', 'bg']);
     bgLease.release();
+  });
+
+  it('recreates an existing la-workbench container when PidsLimit/Init/Memory drift, and reuses once upgraded', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'la-wb-recreate-'));
+    const projectDir = path.join(tmp, 'coder', 'app');
+    fs.mkdirSync(projectDir, { recursive: true });
+    let inspectConfig = { PidsLimit: 200, Init: false, Memory: 6 * GiB };
+    const startedSpecs: any[] = [];
+    const docker = {
+      available: () => true,
+      containerState: vi.fn(async () => ({ id: 'wb-old', state: 'running', status: 'Up 10m' })),
+      inspect: vi.fn(async () => ({ HostConfig: inspectConfig })),
+      hasImage: vi.fn(async () => true),
+      pull: vi.fn(async () => undefined),
+      start: vi.fn(async () => undefined),
+      startDetached: vi.fn(async (spec: any) => {
+        startedSpecs.push(spec);
+        inspectConfig = {
+          PidsLimit: spec.HostConfig.PidsLimit,
+          Init: spec.HostConfig.Init,
+          Memory: spec.HostConfig.Memory,
+        };
+        return 'wb-new';
+      }),
+      stop: vi.fn(async () => undefined),
+      exec: vi.fn(async (_name: string, cmd: string[], cwd: string) => {
+        if (cmd[2]?.includes('printf "node=')) {
+          return { output: 'node=v22.13.0\npython=3.12.7\nuv=0.5.11\n', code: 0 };
+        }
+        return { output: `ok in ${cwd}`, code: 0 };
+      }),
+      stats: vi.fn(async () => null),
+    } as unknown as DockerCtl;
+
+    const wb = new Workbench(docker, tmp, () => null);
+    const res = await wb.run('echo ok', projectDir);
+    expect(res).toEqual({ output: 'ok in /workspaces/coder/app', code: 0 });
+    expect(startedSpecs).toHaveLength(1);
+    expect(startedSpecs[0].replace).toBe(true);
+    expect(startedSpecs[0].HostConfig.PidsLimit).toBe(WORKBENCH_PIDS_LIMIT);
+    expect(startedSpecs[0].HostConfig.Init).toBe(true);
+    expect(startedSpecs[0].HostConfig.Memory).toBe(WORKBENCH_MEMORY_BYTES);
+
+    const wb2 = new Workbench(docker, tmp, () => null);
+    await wb2.run('echo ok2', projectDir);
+    expect(startedSpecs).toHaveLength(1);
+    await wb.stop();
+    await wb2.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('DockerCtl.exec wraps commands with timeout -k 5 and maps timeout exit 124 to timeout message', async () => {
+    const ctl = new DockerCtl(undefined, { DOCKER_HOST: 'tcp://127.0.0.1:2375' });
+    const execCalls: any[] = [];
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValueOnce(1_000).mockReturnValueOnce(7_000);
+    try {
+      (ctl as any).client = {
+        getContainer: () => ({
+          exec: async (opts: any) => {
+            execCalls.push(opts);
+            return {
+              start: async () => {
+                const stream = new PassThrough();
+                queueMicrotask(() => {
+                  stream.write(Buffer.from('partial out\n'));
+                  stream.end();
+                });
+                return stream;
+              },
+              inspect: async () => ({ ExitCode: 124 }),
+            };
+          },
+        }),
+      };
+
+      const res = await ctl.exec(WORKBENCH_NAME, ['bash', '-lc', 'sleep 60'], '/workspaces', 5_000);
+      expect(execCalls).toHaveLength(1);
+      expect(execCalls[0].Cmd.slice(0, 2)).toEqual(['sh', '-c']);
+      expect(execCalls[0].Cmd[2]).toContain('timeout -k 5');
+      expect(execCalls[0].Cmd.slice(3)).toEqual(['_', '5', 'bash', '-lc', 'sleep 60']);
+      expect(res.code).toBe(124);
+      expect(res.output).toContain('partial out');
+      expect(res.output).toContain('[timed out after 5s and was stopped]');
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });
