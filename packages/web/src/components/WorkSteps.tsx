@@ -223,6 +223,7 @@ export const WorkGroupView = memo(WorkGroupViewInner, (a: GroupProps, b: GroupPr
   a.live === b.live && a.defaultOpen === b.defaultOpen && a.liveThought === b.liveThought
   && (a.liveFocus ?? '') === (b.liveFocus ?? '') && (a.livePhase ?? '') === (b.livePhase ?? '')
   && (a.livePrefill?.prefillPct ?? -1) === (b.livePrefill?.prefillPct ?? -1)
+  && (a.livePrefill?.cached ?? -1) === (b.livePrefill?.cached ?? -1)
   && (a.livePrefill?.etaSec ?? -1) === (b.livePrefill?.etaSec ?? -1)
   && (a.livePrefill?.done ?? false) === (b.livePrefill?.done ?? false)
   && sameGroup(a.group, b.group) && sameDiffs(a.diffs, b.diffs) && sameHelpers(a.helpers, b.helpers));
@@ -247,7 +248,7 @@ function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, default
         <span className="work-title">{n === 1 && !live ? (duration ? t('Completed 1 step in {0}', [duration]) : t('Completed 1 step')) : title}</span>
         {activePrefill && (
           <span className="work-prefill-pill mono">
-            Prefill {activePrefill.prefillPct}%{prefillEta ? ` · ${prefillEta}` : ''}
+            {activePrefill.cached >= 1000 ? `Cached ${Math.round(activePrefill.cached / 1000)}k · ` : ''}Prefill {activePrefill.prefillPct}%{prefillEta ? ` · ${prefillEta}` : ''}
           </span>
         )}
         {stats && (stats.added > 0 || stats.removed > 0) && (
@@ -261,7 +262,7 @@ function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, default
           {activePrefill && (
             <li className="work-prefill-row">
               <div className="work-prefill-meta mono">
-                <span>Prefill {activePrefill.prefillPct}%{activePrefill.recentTokPerSec || activePrefill.prefillTokPerSec ? ` · ${Math.round(activePrefill.recentTokPerSec ?? activePrefill.prefillTokPerSec ?? 0)} t/s` : ''}</span>
+                <span>{activePrefill.cached >= 1000 ? `Cached ${Math.round(activePrefill.cached / 1000)}k · ` : ''}Prefill {activePrefill.prefillPct}%{activePrefill.recentTokPerSec || activePrefill.prefillTokPerSec ? ` · ${Math.round(activePrefill.recentTokPerSec ?? activePrefill.prefillTokPerSec ?? 0)} t/s` : ''}</span>
                 {prefillEta && <span>{prefillEta}</span>}
               </div>
               <div className="work-prefill-track"><span style={{ width: `${Math.min(100, Math.max(0, activePrefill.prefillPct))}%` }} /></div>

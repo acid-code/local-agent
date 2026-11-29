@@ -15,6 +15,7 @@ import {
   shrinkBudget,
   quotaAvailability,
   readChatCommand,
+  selectBoundaryDigests,
   summaryTriggerFor,
   type AutoCandidate,
   type ChatMessage,
@@ -96,6 +97,9 @@ export class Engine {
   residentLarge: string[] = [];
   /** runId → which big GPU slot that run holds (llama-server or heavy Ollama). */
   private readonly llamaLeases = new Map<string, 'qwen' | 'uncensored' | 'ollama-large'>();
+  private readonly prewarmControllers = new Map<string, AbortController>();
+  private readonly prewarmTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly lastLlamaSlot = new Map<'qwen' | 'uncensored', string>();
   private readonly gpuGate = new LocalGpuGate();
   extraTools: Tool[] = [];
   /** Set by the routes once OCR is wired: reads an image file for the read_image_text tool. */
@@ -345,6 +349,7 @@ export class Engine {
         if (ended?.cursor.helperId && ['completed', 'failed', 'stopped', 'interrupted', 'cancelled'].includes(ended.status)) this.autonomy.deliver(ended);
         if (ended && ['completed', 'stopped'].includes(ended.status) && !ended.cursor.helperId && !process.env.VITEST) {
           void this.maybeAutoCompact(ended.sessionId);
+          this.schedulePostRunPrewarm(ended);
         }
         // After the first exchange the side model names the chat (3-6 words, the chat's language).
         if (ended && !ended.cursor.helperId && ['completed', 'stopped', 'failed'].includes(ended.status)) this.queueTitles([ended.sessionId]);
@@ -701,12 +706,127 @@ export class Engine {
     }
   }
 
+  /** Abort pending or active post-run KV pre-warm requests (all or for one chat). */
+  cancelPrewarm(sessionId?: string): void {
+    const ids = sessionId ? [sessionId] : [...new Set([...this.prewarmTimers.keys(), ...this.prewarmControllers.keys()])];
+    for (const id of ids) {
+      const timer = this.prewarmTimers.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        this.prewarmTimers.delete(id);
+      }
+      const ctrl = this.prewarmControllers.get(id);
+      if (ctrl) {
+        ctrl.abort();
+        this.prewarmControllers.delete(id);
+      }
+    }
+  }
+
+  private slotCacheFile(kind: 'qwen' | 'uncensored', sessionId: string): string {
+    return `${kind}_${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}.bin`;
+  }
+
+  private async llamaSlotAction(providerRow: ProviderRow, action: 'save' | 'restore', filename: string, signal?: AbortSignal): Promise<boolean> {
+    if (!providerRow.baseUrl) return false;
+    const root = providerRow.baseUrl.replace(/\/+$/, '').replace(/\/v1\/?$/, '');
+    try {
+      const res = await this.fetchImpl(`${root}/slots/0?action=${action}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ filename }),
+        signal: signal ?? AbortSignal.timeout(15_000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  private schedulePostRunPrewarm(ended: RunRow): void {
+    this.cancelPrewarm(ended.sessionId);
+    const timer = setTimeout(() => {
+      this.prewarmTimers.delete(ended.sessionId);
+      void this.prewarmSessionNextTurn(ended);
+    }, 400);
+    if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+      (timer as unknown as { unref: () => void }).unref();
+    }
+    this.prewarmTimers.set(ended.sessionId, timer);
+  }
+
+  /**
+   * Warm llama-server's KV cache for the next user turn of a chat right after a run ends (compacting
+   * finished tool outputs and stripping prior thinking identically to Turn 0 of the next run).
+   */
+  async prewarmSessionNextTurn(ended: RunRow): Promise<{ warmed: boolean; reason: string; tokens?: number }> {
+    if (this.busyRuns() > 0 || ended.cursor.helperId) return { warmed: false, reason: 'busy' };
+    const session = this.store.getSession(ended.sessionId);
+    const agent = this.store.getAgent(ended.agentId);
+    const modelId = session?.activeModelId || ended.modelId;
+    const model = modelId ? this.store.getModel(modelId) : undefined;
+    const providerRow = model ? this.store.getProvider(model.providerId) : undefined;
+    if (!session || !agent || !model || !providerRow?.baseUrl) return { warmed: false, reason: 'missing-model' };
+    if (!(isLlamaServerProvider(providerRow) || isUncensoredProvider(providerRow))) return { warmed: false, reason: 'not-llama-server' };
+
+    const root = providerRow.baseUrl.replace(/\/+$/, '').replace(/\/v1\/?$/, '');
+    const abort = new AbortController();
+    this.prewarmControllers.set(ended.sessionId, abort);
+    try {
+      const slotRes = await this.fetchImpl(`${root}/slots`, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(1500)]) });
+      if (!slotRes.ok) return { warmed: false, reason: `slots-${slotRes.status}` };
+      const slots = await slotRes.json() as { is_processing?: boolean }[];
+      if (slots.some((s) => s.is_processing)) return { warmed: false, reason: 'slot-busy' };
+      if (this.busyRuns() > 0 || abort.signal.aborted) return { warmed: false, reason: 'preempted' };
+
+      const settings = this.store.getSettings();
+      const syntheticRun: RunRow = {
+        ...ended,
+        id: `prewarm_${ended.id}`,
+        status: 'running',
+        cursor: {
+          phase: 'model',
+          turn: 0,
+          agentUpdatedAt: agent.updatedAt,
+          configVersion: settings.version,
+        },
+      };
+      const built = await this.buildMessages(syntheticRun, agent, model, { prewarm: true });
+      if (abort.signal.aborted || this.busyRuns() > 0) return { warmed: false, reason: 'preempted' };
+
+      const prov = providerFor(model, providerRow, this.fetchImpl);
+      let inputTokens = 0;
+      const effort = session.effort && session.effort !== 'off' ? session.effort : undefined;
+      for await (const ev of prov.complete({
+        model: model.apiName,
+        messages: [...built.messages, { role: 'user', content: 'ready' }],
+        tools: built.tools,
+        signal: abort.signal,
+        effort,
+        think: !effort,
+        maxTokens: 1,
+      })) {
+        if (ev.type === 'done' && ev.usage) inputTokens = ev.usage.inputTokens;
+      }
+      const kind = isUncensoredProvider(providerRow) ? 'uncensored' : 'qwen';
+      this.lastLlamaSlot.set(kind, ended.sessionId);
+      return { warmed: true, reason: 'warmed', tokens: inputTokens || undefined };
+    } catch {
+      return { warmed: false, reason: abort.signal.aborted ? 'aborted' : 'error' };
+    } finally {
+      if (this.prewarmControllers.get(ended.sessionId) === abort) this.prewarmControllers.delete(ended.sessionId);
+    }
+  }
+
   /** Runs in flight in this process (any chat). */
   busyRuns(): number { return this.inflight.size; }
 
   /** After a fresh-start reset: drop per-chat caches and stop chat-bound helpers/timers held in memory. */
   forgetChats(sessionIds: string[]) {
-    for (const id of sessionIds) this.autonomy.stopForSession(id);
+    for (const id of sessionIds) {
+      this.autonomy.stopForSession(id);
+      this.cancelPrewarm(id);
+    }
     this.liveStreams.clear();
     this.livePrefills.clear();
     this.lastContext.clear();
@@ -1188,12 +1308,21 @@ export class Engine {
       if (viaOllama) await this.acquireLlamaLease(run.id, 'ollama-large', signal);
     }
     if (providerRow && (isLlamaServerProvider(providerRow) || isUncensoredProvider(providerRow))) {
+      this.cancelPrewarm();
       const kind = isUncensoredProvider(providerRow) ? 'uncensored' : 'qwen';
       await this.acquireLlamaLease(run.id, kind, signal);
       if (signal.aborted) throw new StopError();
       await this.unloadHeavyOllama();
       if (kind === 'uncensored') await this.llama.switchToUncensored();
       else await this.llama.switchToQwen();
+      if (!current.cursor.helperId) {
+        const prevSlotSession = this.lastLlamaSlot.get(kind);
+        if (prevSlotSession && prevSlotSession !== run.sessionId) {
+          await this.llamaSlotAction(providerRow, 'save', this.slotCacheFile(kind, prevSlotSession), signal);
+          await this.llamaSlotAction(providerRow, 'restore', this.slotCacheFile(kind, run.sessionId), signal);
+        }
+        this.lastLlamaSlot.set(kind, run.sessionId);
+      }
     }
     const sessionForCtx = this.store.getSession(run.sessionId);
     const explicitEffort = !current.cursor.noThink && sessionForCtx?.effort ? sessionForCtx.effort : undefined;
@@ -2209,7 +2338,8 @@ export class Engine {
     });
   }
 
-  private async buildMessages(run: RunRow, agent: Agent, model: ModelRow) {
+  private async buildMessages(run: RunRow, agent: Agent, model: ModelRow, options?: { prewarm?: boolean }) {
+    const isPrewarm = Boolean(options?.prewarm);
     const settings = this.store.getSettings();
     const strategy = strategyFor(agent, model, run.cursor.autoRole);
     const notes = agent.memoryEnabled ? this.store.listNotes(agent.id) : [];
@@ -2393,15 +2523,45 @@ export class Engine {
     }
     const notesTokens = pinnedNotes.reduce((sum, note) => sum + estimateTokens(note.text, tok) + 8, 0);
     const turnContextTokens = turnContext ? estimateTokens(turnContext, tok) + 16 : 0;
-    const runMessageIds = messages.filter((message) => !isMidRunSteering(message) && (message.runId === run.id || message.id === user?.id)).map((message) => message.id);
+    const runMessageIds = isPrewarm
+      ? []
+      : messages.filter((message) => !isMidRunSteering(message) && (message.runId === run.id || message.id === user?.id)).map((message) => message.id);
+    const toolTargetByCallId = new Map<string, string>();
+    for (const message of messages) {
+      if (message.role !== 'assistant' || !Array.isArray(message.toolCalls)) continue;
+      for (const tc of message.toolCalls as ToolCall[]) {
+        try {
+          const parsed = JSON.parse(tc.arguments) as { path?: unknown; file?: unknown };
+          const target = parsed.path ?? parsed.file;
+          if (typeof target === 'string' && target.trim()) toolTargetByCallId.set(tc.id, target.trim());
+        } catch { /* ignore malformed historical args */ }
+      }
+    }
+    const rawContextMessages = this.uncoveredMessages(messages.filter((message) => !isMidRunSteering(message)), summaries, effectiveHistoryFloorId)
+      .map((message) => ({
+        id: message.id,
+        role: message.role as 'user' | 'assistant' | 'tool',
+        content: message.content,
+        toolName: message.toolName,
+        toolTarget: message.toolCallId ? (toolTargetByCallId.get(message.toolCallId) ?? null) : null,
+      }));
+    const boundary = run.cursor.digestIds === undefined
+      ? selectBoundaryDigests(rawContextMessages, new Set(runMessageIds), effectiveDigestIds)
+      : { digestIds: effectiveDigestIds ?? [], supersededIds: run.cursor.supersededIds ?? [] };
     const toolDeduction = toolSchemaTokens <= fullBudget * 0.35 ? toolSchemaTokens : 0;
     const plan = planContext({
       strategy, contextWindow: model.contextWindow, practicalBudget: Math.max(settings.outputReserveTokens + 512, fullBudget - turnContextTokens - notesTokens - toolDeduction), outputReserve: settings.outputReserveTokens,
       system, optional: cacheFriendly ? [] : optionalParts,
       pinned: notes.filter((note) => note.pinned).map((note) => note.content),
       summaries, retrieved, tokenizer: tok,
-      messages: this.uncoveredMessages(messages.filter((message) => !isMidRunSteering(message)), summaries, effectiveHistoryFloorId).map((message) => ({ id: message.id, role: message.role as 'user', content: message.content })),
-      run: { messageIds: runMessageIds, digestIds: effectiveDigestIds, historyFloorId: effectiveHistoryFloorId, preserveOlderToolOutput: cacheFriendly },
+      messages: rawContextMessages,
+      run: {
+        messageIds: runMessageIds,
+        digestIds: boundary.digestIds,
+        supersededIds: boundary.supersededIds,
+        historyFloorId: effectiveHistoryFloorId,
+        preserveOlderToolOutput: cacheFriendly,
+      },
       breakdownHints: {
         systemPrompt: estimateTokens(`${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${searchFirstNote}${languageNote}${stageNote}${roleNote}${recoveryNote}`, tok),
         personaAndTools: estimateTokens(`${agent.systemPrompt}${teamNote}${skillNote}`, tok) + toolSchemaTokens,
@@ -2415,34 +2575,37 @@ export class Engine {
     // Keep the run's context decisions on the run, so every later step renders the same prefix.
     const patch: Partial<RunCursor> = {
       digestIds: plan.digestIds,
+      supersededIds: boundary.supersededIds,
       historyFloorId: plan.historyFloorId,
       ...(cacheFriendly ? { notes: pinnedNotes, frozen: frozen ?? { modelId: model.id, system: plan.preamble, turnContext, wsSig, summaryCount: summaries.length } } : {}),
     };
     Object.assign(run.cursor, patch);
-    const stored = this.store.getRun(run.id);
+    const stored = isPrewarm ? null : this.store.getRun(run.id);
     if (stored) this.store.updateRun(run.id, { cursor: { ...stored.cursor, ...patch } });
-    if ((plan.digestIds?.length ?? 0) > digestsBefore) {
+    if (!isPrewarm && (plan.digestIds?.length ?? 0) > digestsBefore) {
       this.store.addStep({
         runId: run.id, kind: 'context', name: 'digest', status: 'completed', input: { digestIds: plan.digestIds },
         output: plan.notes.find((note) => note.startsWith('Condensed')) || 'Condensed older tool results.', toolCallId: null,
         turn: run.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: null, startedAt: now(),
       });
     }
-    if (plan.trimmed.length) {
+    if (!isPrewarm && plan.trimmed.length) {
       this.store.addStep({
         runId: run.id, kind: 'context', name: 'trim', status: 'completed', input: { trimmed: plan.trimmed },
         output: plan.notes.find((note) => note.startsWith('Trimmed')) || 'Trimmed optional context.', toolCallId: null,
         turn: run.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: null, startedAt: now(),
       });
     }
-    for (const piece of plan.excerpted) {
-      if (piece.omitted.length > 80) indexText(this.store, this.vectors, { sessionId: run.sessionId, agentId: agent.id, text: piece.omitted.slice(0, 4000) });
+    if (!isPrewarm) {
+      for (const piece of plan.excerpted) {
+        if (piece.omitted.length > 80) indexText(this.store, this.vectors, { sessionId: run.sessionId, agentId: agent.id, text: piece.omitted.slice(0, 4000) });
+      }
     }
     const cut = plan.excerpted.filter((piece) => piece.omitted.length > 0 && recentRole(messages, piece.id) !== 'tool');
     const cutNote = cut.length
       ? `Cut ${cut.reduce((sum, piece) => sum + piece.omitted.length, 0).toLocaleString('en-US')} characters from the middle of ${cut.length === 1 ? 'a long message' : `${cut.length} long messages`} to fit ${model.name}. The start and end were kept.`
       : '';
-    if (cutNote && run.cursor.turn === 0) {
+    if (!isPrewarm && cutNote && run.cursor.turn === 0) {
       this.store.addStep({
         runId: run.id, kind: 'context', name: 'excerpt', status: 'completed', input: { excerpted: cut.map((piece) => ({ id: piece.id, omittedChars: piece.omitted.length })) },
         output: cutNote, toolCallId: null, turn: run.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: null, startedAt: now(),
@@ -2457,8 +2620,10 @@ export class Engine {
       budget: fullUsableBudget,
       remaining: Math.max(0, fullUsableBudget - plan.breakdown.used),
     };
-    this.lastContext.set(run.sessionId, { modelId: model.id, breakdown: uiBreakdown });
-    this.bus.publish({ type: 'context', runId: run.id, sessionId: run.sessionId, used: uiBreakdown.used, budget: uiBreakdown.budget, breakdown: uiBreakdown });
+    if (!isPrewarm) {
+      this.lastContext.set(run.sessionId, { modelId: model.id, breakdown: uiBreakdown });
+      this.bus.publish({ type: 'context', runId: run.id, sessionId: run.sessionId, used: uiBreakdown.used, budget: uiBreakdown.budget, breakdown: uiBreakdown });
+    }
     const recent = new Map(messages.map((message) => [message.id, message]));
     const runIds = new Set(runMessageIds);
     const chat: ChatMessage[] = [{ role: 'system', content: plan.preamble }];
@@ -2488,7 +2653,7 @@ export class Engine {
       if (index <= 0) index = chat.length - 1;
       chat[index] = { ...chat[index]!, content: `${chat[index]!.content}\n\n<note>\n${note.text}\n</note>` };
     }
-    return { plan, messages: chat, cutNote };
+    return { plan, messages: chat, cutNote, tools: menuTools };
   }
 
   /** Models served by llama-server get a turn-stable system prompt so its prompt cache hits. */

@@ -7,6 +7,10 @@ export interface ContextSourceMessage {
   id: string;
   role: 'user' | 'assistant' | 'tool';
   content: string;
+  /** Tool that produced this message (when role === 'tool'), used for run-boundary compaction. */
+  toolName?: string | null;
+  /** Primary file target (e.g. path/file argument) for detecting stale or duplicate reads/writes. */
+  toolTarget?: string | null;
 }
 
 export interface SummaryNode {
@@ -45,8 +49,10 @@ export interface PlanInput {
   run?: {
     /** Ids of the messages that belong to the current run, the user turn included. */
     messageIds: string[];
-    /** Tool results of this run already shown as digests. Monotonic within a run. */
+    /** Tool results of this run or prior finished runs already shown as digests. Monotonic across turns. */
     digestIds?: string[];
+    /** Prior-run plan / duplicate file-read ids superseded by newer calls in earlier finished runs. */
+    supersededIds?: string[];
     /** Oldest pre-run message kept in this run (fixed after the first step). '' = none; undefined = first step. */
     historyFloorId?: string;
     /** Keep prior-run tool outputs in their raw form (unless already digested) so cross-run KV prefixes stay identical. */
@@ -100,6 +106,69 @@ export function digestToolOutput(content: string, messageId: string, maxChars = 
   const outline = middle.split('\n').filter((line) => OUTLINE.test(line)).map((line) => line.trim().slice(0, 100)).slice(0, 24);
   const lines = content.split('\n').length;
   return `${head}\n…[digest: ${chars.length - maxChars} of ${chars.length} characters (${lines} lines) not shown${outline.length ? '; outline of the hidden part:' : ''}]\n${outline.join('\n')}${outline.length ? '\n' : ''}…[read the hidden part with read_output message=${messageId}, or re-read a slice of the file with startLine/endLine]…\n${tail}`;
+}
+
+/**
+ * Compact a finished-run tool message once at run boundaries. Unlike live intra-run results, stale verbose tool
+ * outputs (shell logs, web/browser dumps, patches, superseded plans, or large/duplicate file reads) bloat the
+ * KV cache without adding value on subsequent turns while remaining accessible via read_output.
+ */
+export function compactFinishedToolOutput(message: ContextSourceMessage, superseded = false): string {
+  const len = codePoints(message.content).length;
+  const tool = (message.toolName || '').toLowerCase();
+  if (tool === 'plan' && superseded && len > 320) {
+    return `Previous plan (superseded by a later plan). Full text: read_output message=${message.id}.`;
+  }
+  if (tool === 'read_file') {
+    if (superseded && len > 1_200) return digestToolOutput(message.content, message.id, 1_200);
+    if (len > 8_000) return digestToolOutput(message.content, message.id, 1_600);
+    return message.content;
+  }
+  const verboseTool = tool === 'shell' || tool === 'exec' || tool === 'browse' || tool === 'web_fetch' || tool === 'web_search' || tool === 'apply_patch' || tool === 'write_file' || tool === 'edit_file';
+  const threshold = verboseTool ? 1_500 : 2_800;
+  const targetChars = verboseTool ? 1_400 : 1_600;
+  return len > threshold ? digestToolOutput(message.content, message.id, targetChars) : message.content;
+}
+
+/**
+ * Compute finished-run tool message IDs that should be compacted at the boundary of a new run, along with
+ * superseded prior-run plan / duplicate file-read IDs. Only inspects messages before `runMessageIds`.
+ */
+export function selectBoundaryDigests(
+  messages: ContextSourceMessage[],
+  runMessageIds: ReadonlySet<string>,
+  existingDigests?: Iterable<string>,
+): { digestIds: string[]; supersededIds: string[] } {
+  const firstRun = messages.findIndex((message) => runMessageIds.has(message.id));
+  const before = firstRun >= 0 ? messages.slice(0, firstRun) : messages;
+  const latestPlanId = [...before].reverse().find((m) => m.role === 'tool' && (m.toolName || '').toLowerCase() === 'plan')?.id;
+  const fileTarget = (m: ContextSourceMessage) =>
+    (m.toolTarget || m.content.match(/^([^\n\r[\]]+?)\s*\[\d+\s+chars/)?.[1] || '').trim().toLowerCase();
+  const latestFileTouchByPath = new Map<string, string>();
+  for (const m of before) {
+    if (m.role !== 'tool') continue;
+    const tool = (m.toolName || '').toLowerCase();
+    if (tool !== 'read_file' && tool !== 'write_file' && tool !== 'edit_file' && tool !== 'apply_patch') continue;
+    const target = fileTarget(m);
+    if (target) latestFileTouchByPath.set(target, m.id);
+  }
+  const digests = new Set<string>(existingDigests ?? []);
+  const superseded = new Set<string>();
+  for (const m of before) {
+    if (m.role !== 'tool') continue;
+    const tool = (m.toolName || '').toLowerCase();
+    let isSup = false;
+    if (tool === 'plan' && latestPlanId && m.id !== latestPlanId) isSup = true;
+    else if (tool === 'read_file') {
+      const target = fileTarget(m);
+      if (target && latestFileTouchByPath.get(target) !== m.id) isSup = true;
+    }
+    if (isSup) superseded.add(m.id);
+    if (!digests.has(m.id) && compactFinishedToolOutput(m, isSup) !== m.content) {
+      digests.add(m.id);
+    }
+  }
+  return { digestIds: [...digests], supersededIds: [...superseded] };
 }
 
 function tokens(text: string, tokenizer: TokenizerId) {
@@ -334,6 +403,7 @@ function planRunAware(
   const run = input.run!;
   const runIds = new Set(run.messageIds);
   const digests = new Set(run.digestIds ?? []);
+  const superseded = new Set(run.supersededIds ?? []);
   const excerpted: { id: string; omitted: string }[] = [];
   const notes = ctx.notes;
   const cost = (message: ContextSourceMessage) => tokens(message.content, input.tokenizer) + 4;
@@ -341,9 +411,14 @@ function planRunAware(
   const runMessages = firstRun >= 0 ? input.messages.slice(firstRun) : [];
   const before = firstRun >= 0 ? input.messages.slice(0, firstRun) : input.messages.slice();
 
+  const renderDigest = (message: ContextSourceMessage) => {
+    const compacted = compactFinishedToolOutput(message, superseded.has(message.id));
+    return { ...message, content: compacted !== message.content ? compacted : digestToolOutput(message.content, message.id) };
+  };
+
   const render = (message: ContextSourceMessage): ContextSourceMessage => {
     if (message.role === 'tool') {
-      if (digests.has(message.id)) return { ...message, content: digestToolOutput(message.content, message.id) };
+      if (digests.has(message.id)) return renderDigest(message);
       if (codePoints(message.content).length > RUN_TOOL_CAP_CHARS) {
         const fit = headTailExcerpt(message.content, RUN_TOOL_CAP_CHARS);
         excerpted.push({ id: message.id, omitted: fit.omitted });
@@ -392,8 +467,8 @@ function planRunAware(
   let room = ctx.room - runCost;
   const maxOlder = input.strategy === 'pinned' ? 4 : 60;
   const olderRendered = run.preserveOlderToolOutput
-    ? before.map((message) => (message.role === 'tool' && digests.has(message.id) ? { ...message, content: digestToolOutput(message.content, message.id) } : render(message)))
-    : before.map((message) => (message.role === 'tool' ? { ...message, content: digestToolOutput(message.content, message.id) } : render(message)));
+    ? before.map((message) => (message.role === 'tool' && digests.has(message.id) ? renderDigest(message) : render(message)))
+    : before.map((message) => (message.role === 'tool' ? renderDigest(message) : render(message)));
   let start = before.length;
   const floorIndex = run.historyFloorId ? before.findIndex((message) => message.id === run.historyFloorId) : -1;
   if (floorIndex >= 0) {

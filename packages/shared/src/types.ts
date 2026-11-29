@@ -148,8 +148,9 @@ export interface RunCursor {
   researchRetried?: boolean;
   /** One automatic nudge when a high-confidence skill was not loaded. */
   skillRetried?: boolean;
-  /** Run-aware context: tool results of this run shown as digests (only grows), and the fixed oldest history message. */
+  /** Run-aware context: tool results shown as digests (only grows), superseded prior-run ids, and fixed oldest history message. */
   digestIds?: string[];
+  supersededIds?: string[];
   historyFloorId?: string;
   /** System prompt and per-run context frozen at the first model step, so the prompt prefix stays byte-identical. */
   frozen?: { modelId: string; system: string; turnContext: string; wsSig?: string; summaryCount?: number };

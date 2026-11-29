@@ -357,6 +357,56 @@ describe('append-only prompt for cache-friendly models', () => {
     expect(breakdown.used).toBeLessThanOrEqual(8192 - 2048);
     await built.app.close();
   });
+
+  it('compacts bulky finished-run shell outputs and superseded plans once at run boundaries while keeping intra-run prefixes frozen', async () => {
+    const built = await setup();
+    built.store.db.prepare('UPDATE models SET context_window = 65536, practical_budget = 32768 WHERE id = ?').run('model_rehearsal');
+    const run1 = built.store.createRun({ sessionId: built.session.id, agentId: built.agent.id, configVersion: 1, cursor: { phase: 'done', turn: 2 } });
+    built.store.updateRun(run1.id, { status: 'completed', modelId: 'model_rehearsal' });
+    built.store.insertMessage({ sessionId: built.session.id, role: 'user', content: 'build app', toolCallId: null, toolName: null, toolCalls: null, agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null });
+    built.store.insertMessage({
+      sessionId: built.session.id, role: 'assistant', content: '', toolCallId: null, toolName: null,
+      toolCalls: [
+        { id: 'p1', name: 'plan', arguments: '{}' },
+        { id: 'p2', name: 'plan', arguments: '{}' },
+        { id: 's1', name: 'shell', arguments: '{"command":"npm run build"}' },
+        { id: 'r_old', name: 'read_file', arguments: '{"path":"app.ts"}' },
+        { id: 'r_new', name: 'read_file', arguments: '{"path":"app.ts"}' },
+        { id: 'r1', name: 'read_file', arguments: '{"path":"file.txt"}' },
+      ],
+      agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null,
+    });
+    const oldPlan = built.store.insertMessage({ sessionId: built.session.id, role: 'tool', content: `Plan v1: ${'step '.repeat(120)}`, toolCallId: 'p1', toolName: 'plan', toolCalls: null, agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null });
+    const newPlan = built.store.insertMessage({ sessionId: built.session.id, role: 'tool', content: 'Plan v2: concise final plan.', toolCallId: 'p2', toolName: 'plan', toolCalls: null, agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null });
+    const noisyShell = built.store.insertMessage({ sessionId: built.session.id, role: 'tool', content: `HEAD_MARKER\n${Array.from({ length: 60 }, (_, i) => `build log line ${i + 1}: installing dependencies`).join('\n')}\nTAIL_MARKER`, toolCallId: 's1', toolName: 'shell', toolCalls: null, agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null });
+    const oldRead = built.store.insertMessage({ sessionId: built.session.id, role: 'tool', content: `old app.ts v1 ${'code '.repeat(300)}`, toolCallId: 'r_old', toolName: 'read_file', toolCalls: null, agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null });
+    const latestRead = built.store.insertMessage({ sessionId: built.session.id, role: 'tool', content: `latest app.ts v2 ${'code '.repeat(300)}`, toolCallId: 'r_new', toolName: 'read_file', toolCalls: null, agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null });
+    const bigFile = built.store.insertMessage({ sessionId: built.session.id, role: 'tool', content: `Lines 1-200 of 200:\n${'0123456789'.repeat(900)}\nEND_OF_BIG_FILE`, toolCallId: 'r1', toolName: 'read_file', toolCalls: null, agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null });
+    built.store.insertMessage({ sessionId: built.session.id, role: 'assistant', content: 'Build step finished.', toolCallId: null, toolName: null, toolCalls: null, agentId: built.agent.id, runId: run1.id, imageUrl: null, routingNote: null });
+
+    const read = (id: string, file: string): ToolCall => ({ id, name: 'read_file', arguments: JSON.stringify({ path: file }) });
+    built.provider.steps = [
+      { thinking: 'Checking notes.', toolCalls: [read('c1', 'notes.txt')] },
+      { text: 'Checked notes after boundary compaction.' },
+    ];
+    const r2 = await built.engine.startTurn({ sessionId: built.session.id, agentId: built.agent.id, content: 'continue building the bus arrival app features cleanly' });
+    await waitFor(() => ['completed', 'failed'].includes(built.store.getRun(r2.id)?.status ?? ''));
+    expect(built.store.getRun(r2.id)!.status).toBe('completed');
+    expect(built.provider.calls).toHaveLength(2);
+    const [t0, t1] = built.provider.calls;
+    // Superseded plan replaced, noisy shell, stale duplicate read_file, & 9000-char finished read_file digested; latest concise plan & latest read_file preserved:
+    expect(t0!.find((m) => m.toolCallId === 'p1')?.content).toMatch(/Previous plan \(superseded.*read_output message=/);
+    expect(t0!.find((m) => m.toolCallId === 'p2')?.content).toBe('Plan v2: concise final plan.');
+    expect(t0!.find((m) => m.toolCallId === 's1')?.content).toContain(`read_output message=${noisyShell.id}`);
+    expect(t0!.find((m) => m.toolCallId === 'r_old')?.content).toContain(`read_output message=${oldRead.id}`);
+    expect(t0!.find((m) => m.toolCallId === 'r_new')?.content).toBe(latestRead.content);
+    expect(t0!.find((m) => m.toolCallId === 'r1')?.content).toContain(`read_output message=${bigFile.id}`);
+    // Turn 1 preserves Turn 0 prefix identically:
+    expect(t1!.slice(0, t0!.length)).toEqual(t0);
+    expect(built.store.getRun(r2.id)!.cursor.digestIds).toEqual(expect.arrayContaining([oldPlan.id, noisyShell.id, oldRead.id, bigFile.id]));
+    expect(newPlan.id).toBeTruthy();
+    await built.app.close();
+  });
 });
 
 describe('cache stats in the trace and monitor', () => {

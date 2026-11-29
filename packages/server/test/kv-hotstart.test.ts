@@ -115,4 +115,52 @@ describe('KV hot-start warmup, static-first prefix ordering, and Superpowers ski
 
     await built.app.close();
   });
+
+  it('prewarms the next-turn prompt for llama-server with compacted finished shell outputs and no old reasoning', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-prewarm-next-')); dirs.push(dir);
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/slots')) {
+        return new Response(JSON.stringify([{ id: 0, is_processing: false }]), { status: 200 });
+      }
+      if (url.endsWith('/chat/completions')) {
+        calls.push({ url, body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown> });
+        const sse = [
+          'data: {"choices":[{"index":0,"delta":{"content":"ready"},"finish_reason":null}]}',
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":950,"completion_tokens":1}}',
+          'data: [DONE]',
+          '',
+        ].join('\n\n');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      return new Response('ok', { status: 200 });
+    }) as typeof fetch;
+
+    const built = await buildApp({ dataDir: dir, startScheduler: false, serveWeb: false, fetchImpl: mockFetch });
+    const setupRes = await built.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'asaf', password: ['fixture', 'owner', '13'].join('-') } });
+    const cookies = { la_session: setupRes.cookies.find((c) => c.name === 'la_session')!.value };
+    built.store.db.prepare(`INSERT OR REPLACE INTO providers (id, kind, name, base_url, api_key_env, enabled, created_at) VALUES ('prov_llama', 'openai_compat', 'llama-server', 'http://127.0.0.1:8080/v1', NULL, 1, datetime('now'))`).run();
+    built.store.db.prepare(`INSERT OR REPLACE INTO models (id, provider_id, name, api_name, profile_id, tokenizer, context_window, practical_budget, strategy, size_class, is_local, modalities, strengths, typical_q4_gib, notes, source, enabled) VALUES ('model_qwen_test', 'prov_llama', 'Qwen3.6 Test', 'qwen3.6', 'qwen3.6', 'qwen', 131072, 120000, 'default', 'large', 1, '["text"]', '["general"]', 24, '', 'llama-server', 1)`).run();
+
+    const agent = (await built.app.inject({ method: 'POST', url: '/api/agents', cookies, payload: { name: 'PrewarmTester', systemPrompt: 'Static base persona instructions.', toolAllowlist: ['read_file', 'shell'], modelId: 'model_qwen_test' } })).json().agent as { id: string; ownerId: string };
+    const session = built.store.createSession({ agentId: agent.id, ownerId: agent.ownerId });
+    const created = built.store.createRun({ sessionId: session.id, agentId: agent.id, configVersion: 1, cursor: { phase: 'done', turn: 1 } });
+    const endedRun = built.store.updateRun(created.id, { status: 'completed', modelId: 'model_qwen_test' })!;
+    built.store.insertMessage({ sessionId: session.id, role: 'user', content: 'run build', toolCallId: null, toolName: null, toolCalls: null, agentId: agent.id, runId: endedRun.id, imageUrl: null, routingNote: null });
+    built.store.insertMessage({ sessionId: session.id, role: 'tool', content: `BUILD_START\n${'log output line\n'.repeat(160)}BUILD_END`, toolCallId: 'sh1', toolName: 'shell', toolCalls: null, agentId: agent.id, runId: endedRun.id, imageUrl: null, routingNote: null });
+    built.store.insertMessage({ sessionId: session.id, role: 'assistant', thinking: 'Internal old thought that should be stripped next turn.', content: 'Build complete.', toolCallId: null, toolName: null, toolCalls: null, agentId: agent.id, runId: endedRun.id, imageUrl: null, routingNote: null });
+
+    const res = await built.engine.prewarmSessionNextTurn(endedRun);
+    expect(res).toEqual({ warmed: true, reason: 'warmed', tokens: 950 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body).toMatchObject({ max_tokens: 1, cache_prompt: true, model: 'qwen3.6' });
+    const sentMsgs = calls[0]!.body.messages as { role: string; content: string; reasoning_content?: string }[];
+    expect(sentMsgs.some((m) => m.role === 'tool' && m.content.includes('digest:'))).toBe(true);
+    expect(sentMsgs.some((m) => Boolean(m.reasoning_content))).toBe(false);
+    // Ensure prewarm did not leave phantom run_steps rows behind:
+    expect(built.store.listSteps(`prewarm_${endedRun.id}`)).toHaveLength(0);
+
+    await built.app.close();
+  });
 });

@@ -490,7 +490,7 @@ function ModelLiveViz({
             <span>
               {isPrefilling
                 ? workPct != null
-                  ? `Prefill ${workPct}%${prefillTps ? ` · ${prefillTps} t/s` : ''}${prefillEta ? ` · ${prefillEta} left` : ''}`
+                  ? `${cached >= 1000 ? `Cached ${Math.round(cached / 1000)}k · ` : ''}Prefill ${workPct}%${prefillTps ? ` · ${prefillTps} t/s` : ''}${prefillEta ? ` · ${prefillEta} left` : ''}`
                   : 'Prefilling…'
                 : isGenerating
                   ? `Generating${slot?.nDecoded ? ` · ${slot.nDecoded} tok` : ''}`

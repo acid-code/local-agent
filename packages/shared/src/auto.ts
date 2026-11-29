@@ -117,41 +117,53 @@ function chatLocals(models: AutoCandidate[]) {
   return models.filter((model) => model.enabled && model.local && !model.embedding && model.providerKind !== 'rehearsal');
 }
 
+/** True when a model is an uncensored / abliterated variant that Auto must never pick unless explicitly requested. */
+export function isUncensoredModel(model: Pick<AutoCandidate, 'apiName' | 'name' | 'providerName'>): boolean {
+  return /\buncensored\b|\babliterated\b|\bheretic\b|\bhauhaucs\b/i.test(`${model.apiName} ${model.name} ${model.providerName ?? ''}`);
+}
+
 export function modelLabel(model: Pick<AutoCandidate, 'apiName' | 'name'>): string {
   return `${model.apiName} ${model.name}`;
 }
 
-/** llama.cpp / Ollama Qwen3.6 35B-A3B, the box's main brain. */
-export function isQwenMain(model: Pick<AutoCandidate, 'apiName' | 'name'>): boolean {
+/** llama.cpp / Ollama Qwen3.6 35B-A3B, the box's main brain. Never matches uncensored variants. */
+export function isQwenMain(model: Pick<AutoCandidate, 'apiName' | 'name' | 'providerName'>): boolean {
+  if (isUncensoredModel(model)) return false;
   const label = modelLabel(model);
   return /qwen3\.?6/i.test(label) || (/35b/i.test(label) && /a3b/i.test(label));
 }
 
 export function detectMain(models: AutoCandidate[]): AutoCandidate | undefined {
   const pool = chatLocals(models);
-  const gemma = pool.find((model) => /gemma/i.test(modelLabel(model)) && /(26b|a4b)/i.test(modelLabel(model)));
-  const qwen = pool.find(isQwenMain);
+  const standard = pool.filter((model) => !isUncensoredModel(model));
+  const searchPool = standard.length ? standard : pool;
+  const gemma = searchPool.find((model) => /gemma/i.test(modelLabel(model)) && /(26b|a4b)/i.test(modelLabel(model)));
+  const qwen = searchPool.find(isQwenMain);
   // Qwen3.6 on llama-server is the main brain. Preferring gemma4 here made Auto fall back to it whenever
   // the main slot was empty, which loaded 18 GB in Ollama next to llama-server.
-  return qwen ?? gemma ?? pool.find((model) => model.sizeClass === 'large') ?? pool[0];
+  return qwen ?? gemma ?? searchPool.find((model) => model.sizeClass === 'large') ?? searchPool[0];
 }
 
 /** gemma3:4b first (titles, short replies), then the smallest local chat model. */
 export function detectFast(models: AutoCandidate[]): AutoCandidate | undefined {
   const pool = chatLocals(models);
-  const gemma4b = pool.find((model) => /gemma3/i.test(modelLabel(model)) && /4b/i.test(modelLabel(model)));
-  const small = pool.filter((model) => model.sizeClass === 'small').sort((a, b) => a.practicalBudget - b.practicalBudget)[0];
+  const standard = pool.filter((model) => !isUncensoredModel(model));
+  const searchPool = standard.length ? standard : pool;
+  const gemma4b = searchPool.find((model) => /gemma3/i.test(modelLabel(model)) && /4b/i.test(modelLabel(model)));
+  const small = searchPool.filter((model) => model.sizeClass === 'small').sort((a, b) => a.practicalBudget - b.practicalBudget)[0];
   return gemma4b ?? small;
 }
 
 /** gpt-oss (or another non-Qwen coder) when present, else the llama.cpp Qwen main model. */
 export function detectCoder(models: AutoCandidate[]): AutoCandidate | undefined {
   const pool = chatLocals(models);
+  const standard = pool.filter((model) => !isUncensoredModel(model));
+  const searchPool = standard.length ? standard : pool;
   const label = (model: AutoCandidate) => modelLabel(model);
-  return pool.find((model) => /gpt[-_.: ]?oss|devstral|codestral|deepseek[-_.: ]?coder/i.test(label(model)))
-    ?? pool.find((model) => /coder/i.test(label(model)) && !/qwen/i.test(label(model)))
-    ?? pool.find((model) => /coder/i.test(label(model)))
-    ?? pool.find(isQwenMain);
+  return searchPool.find((model) => /gpt[-_.: ]?oss|devstral|codestral|deepseek[-_.: ]?coder/i.test(label(model)))
+    ?? searchPool.find((model) => /coder/i.test(label(model)) && !/qwen/i.test(label(model)))
+    ?? searchPool.find((model) => /coder/i.test(label(model)))
+    ?? searchPool.find(isQwenMain);
 }
 
 function fallbackModel(models: AutoCandidate[]): AutoCandidate {
@@ -204,7 +216,7 @@ export function resolveRole(role: AutoRole, map: AutoMap, models: AutoCandidate[
   if (role === 'coder') {
     const wanted = (map.coder || '').trim();
     const named = namedOrNull(models, wanted);
-    return wrap(wanted, named ?? detectCoder(models) ?? main, Boolean(named), false);
+    return wrap(wanted, named ?? matchedMain ?? detectCoder(models) ?? main, Boolean(named), false);
   }
   if (role === 'thinking') {
     const wanted = (map.thinking || '').trim();
@@ -266,19 +278,22 @@ export function autoRoleHealth(map: AutoMap, models: AutoCandidate[]): { ok: boo
   return { ok: missing.length === 0, detail, roles };
 }
 
-export function hebrewScore(model: Pick<AutoCandidate, 'apiName' | 'name' | 'local' | 'providerKind'>): number {
+export function hebrewScore(model: Pick<AutoCandidate, 'apiName' | 'name' | 'local' | 'providerKind' | 'providerName'>): number {
   const label = `${model.apiName} ${model.name}`.toLowerCase();
   if (!model.local && model.providerKind === 'gemini') return 100;
   if (/smollm|tinyllama|phi|nomic|embed/.test(label)) return 0;
   const size = Number(label.match(/(\d+(?:\.\d+)?)b\b/)?.[1] ?? (label.includes('e4b') ? 4 : label.includes('e2b') ? 2 : 3));
   const family = /gemma|aya|command-r|dicta/.test(label) ? 1 : /qwen/.test(label) ? 0.85 : /llama|mistral/.test(label) ? 0.6 : 0.5;
-  return Math.min(95, Math.round((10 + Math.log2(1 + size) * 15) * family));
+  const raw = Math.min(95, Math.round((10 + Math.log2(1 + size) * 15) * family));
+  return isUncensoredModel(model) ? Math.max(1, raw - 40) : raw;
 }
 
-/** The strongest Hebrew writer among usable chat models: Gemini when its quota is open, else the best local that fits. */
+/** The strongest Hebrew writer among usable chat models: Gemini when its quota is open, else the best non-uncensored local that fits. */
 export function pickHebrewModel(models: AutoCandidate[], fits?: (model: AutoCandidate) => boolean): AutoCandidate | undefined {
   const pool = models.filter((model) => model.enabled && !model.embedding && model.providerKind !== 'rehearsal' && (model.local ? (fits ? fits(model) : true) : model.providerKind === 'gemini' && model.quotaOpen !== false));
-  return pool.map((model) => ({ model, score: hebrewScore(model) })).filter((row) => row.score > 0).sort((a, b) => b.score - a.score)[0]?.model;
+  const standard = pool.filter((model) => !isUncensoredModel(model));
+  const chosenPool = standard.length ? standard : pool;
+  return chosenPool.map((model) => ({ model, score: hebrewScore(model) })).filter((row) => row.score > 0).sort((a, b) => b.score - a.score)[0]?.model;
 }
 
 function taskRole(text: string, stage?: 'plan' | 'implement'): AutoRole {

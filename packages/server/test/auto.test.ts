@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DEFAULT_AUTO_MAP, autoRoleHealth, decideAuto, describeAutoRoles, detectCoder, detectFast, matchAutoModel, summaryTriggerFor, type AutoCandidate, type AutoMap } from '@local-agent/shared';
+import { DEFAULT_AUTO_MAP, autoRoleHealth, decideAuto, describeAutoRoles, detectCoder, detectFast, detectMain, matchAutoModel, pickHebrewModel, resolveRole, summaryTriggerFor, type AutoCandidate, type AutoMap } from '@local-agent/shared';
 import { buildApp } from '../src/app.js';
 import { toolCapabilityWarnings } from '../src/ollama.js';
 import { ollamaNumCtx, providerFor, type ModelProvider } from '../src/providers.js';
@@ -212,6 +212,16 @@ describe('auto role availability', () => {
     expect(detectCoder([qwen, oss])?.id).toBe('oss');
     expect(detectCoder([qwen])?.id).toBe('qwen');
     expect(autoRoleHealth({ ...DEFAULT_AUTO_MAP, coder: 'gpt-oss:20b' }, [qwen, oss]).roles.find((row) => row.role === 'coder')?.modelId).toBe('oss');
+  });
+
+  it('never picks Uncensored over regular Qwen3.6 during Auto fallback, detectMain, detectCoder, or pickHebrewModel', () => {
+    const uncensored = model({ id: 'unc', name: 'Qwen3.6 35B-A3B Uncensored', apiName: 'Qwen3.6-35B-A3B-Uncensored', providerName: 'llama-server Uncensored' });
+    const qwen = model({ id: 'qwen', name: 'Qwen3.6-35B-A3B', apiName: 'qwen3.6-35b-a3b', providerName: 'llama-server' });
+    expect(detectMain([uncensored, qwen])?.id).toBe('qwen');
+    expect(detectCoder([uncensored, qwen])?.id).toBe('qwen');
+    expect(pickHebrewModel([uncensored, qwen])?.id).toBe('qwen');
+    expect(resolveRole('coder', staleMap, [uncensored, qwen]).model.id).toBe('qwen');
+    expect(decideAuto({ text: 'implement bus notifications', stage: 'implement', map: staleMap, models: [uncensored, qwen] }).modelId).toBe('qwen');
   });
 
   it('stays green when only gemma3:4b is installed, and goes red when no chat model exists', () => {
