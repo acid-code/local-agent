@@ -2,10 +2,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkOrRepair, mergeToolParameters, toolArgumentsSchema } from '../src/contracts.js';
+import { checkOrRepair, mergeToolParameters, toolArgumentsSchema, toolParameters } from '../src/contracts.js';
 import { CODING_TOOLS } from '../src/coding.js';
+import { CONNECTOR_TOOLS } from '../src/connectors.js';
 import { argumentsError } from '../src/engine.js';
-import { toolsFor, type ToolContext } from '../src/tools.js';
+import { shareFileTool, findContextTool } from '../src/files.js';
+import { ocrTool, understandImageTool } from '../src/ocr.js';
+import { repoMemoryTool, repoSearchTool } from '../src/repo-brain.js';
+import { repoSyncTool } from '../src/repos.js';
+import { tasksTool, enterPlanModeTool, exitPlanModeTool } from '../src/tasks.js';
+import { BUILTIN_TOOLS, kbSearchTool, loadSkillTool, setFocusTool, toolsFor, type ToolContext } from '../src/tools.js';
+import { vercelTools } from '../src/vercel.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -99,5 +106,29 @@ describe('tool schemas the model sees', () => {
     expect(msg).toMatch(/TRUNCATED BY OUTPUT LIMIT/i);
     expect(msg).toMatch(/append: true/i);
     expect(msg).toMatch(/modular files/i);
+  });
+
+  it('keeps full parity between all tool declarations and Zod contracts without false required keys', () => {
+    const allTools = [
+      ...BUILTIN_TOOLS, ...CODING_TOOLS, ...CONNECTOR_TOOLS(),
+      tasksTool(), enterPlanModeTool(), exitPlanModeTool(),
+      repoMemoryTool(), repoSearchTool(), shareFileTool(), findContextTool(),
+      kbSearchTool(), loadSkillTool(), setFocusTool(),
+      ocrTool(), understandImageTool(), repoSyncTool(), ...vercelTools(),
+    ];
+    for (const tool of allTools) {
+      const ownProps = Object.keys((tool.parameters as { properties?: Props }).properties ?? {});
+      const ownReq = ((tool.parameters as { required?: string[] }).required ?? []).slice().sort();
+      const contractSchema = toolParameters(tool.name) as { properties?: Props; required?: string[] };
+      const cProps = Object.keys(contractSchema.properties ?? {});
+      if (!cProps.length) continue;
+      for (const prop of ownProps) {
+        expect(cProps, `${tool.name}.${prop} missing from Zod contract`).toContain(prop);
+      }
+      const cReq = (contractSchema.required ?? []).slice().sort();
+      expect(cReq, `${tool.name}.required drifted`).toEqual(ownReq);
+    }
+    expect((toolParameters('grep') as { required?: string[] }).required).toEqual(['pattern']);
+    expect(Object.keys((toolParameters('shell') as { properties?: Props }).properties ?? {})).toContain('use_vpn');
   });
 });

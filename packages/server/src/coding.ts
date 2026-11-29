@@ -488,17 +488,35 @@ export const CODING_TOOLS: Tool[] = [
     mutates: () => false,
     approval: () => null,
     async execute(args, ctx) {
-      const root = allowedRoot(ctx, String(args.path || '.'));
-      if (!root) throw new Error('That folder is not in this workshop.');
+      const targets = resolveSearchTargets(ctx, args.path ? String(args.path) : undefined);
       const limit = Math.max(1, Math.min(80, Math.floor(Number(args.maxResults) || 40)));
       const context = Math.max(0, Math.min(10, Math.floor(Number(args.context) || 0)));
-      return runGrep(root.full, String(args.pattern), {
+      const opts = {
         include: args.include ? String(args.include) : undefined,
         ignoreCase: args.ignoreCase !== false,
         context,
         filesOnly: Boolean(args.filesOnly),
         limit,
-      });
+      };
+      if (targets.length === 1 && !targets[0]!.prefix) {
+        return runGrep(targets[0]!.full, String(args.pattern), opts);
+      }
+      const chunks: string[] = [];
+      let count = 0;
+      for (const target of targets) {
+        if (count >= limit) break;
+        const out = await runGrep(target.full, String(args.pattern), { ...opts, limit: Math.max(1, limit - count) });
+        if (!out || out === 'No matches.') continue;
+        const lines = out.split('\n');
+        const body = /^Found \d+ /.test(lines[0] || '') ? lines.slice(1) : lines;
+        for (const line of body) {
+          if (!line) continue;
+          if (line === '--') { chunks.push('--'); continue; }
+          chunks.push(target.prefix ? `${target.prefix}/${line}` : line);
+          if (opts.filesOnly || /^[^:]+:\d+:/.test(line)) count += 1;
+        }
+      }
+      return chunks.length ? chunks.join('\n') : 'No matches.';
     },
   },
   {
@@ -508,10 +526,14 @@ export const CODING_TOOLS: Tool[] = [
     mutates: () => false,
     approval: () => null,
     async execute(args, ctx) {
-      const root = allowedRoot(ctx, String(args.path || '.'));
-      if (!root) throw new Error('That folder is not in this workshop.');
-      const hits = await walkNames(root.full, String(args.pattern), 80);
-      return hits.join('\n') || 'No files.';
+      const targets = resolveSearchTargets(ctx, args.path ? String(args.path) : undefined);
+      const out: string[] = [];
+      for (const target of targets) {
+        if (out.length >= 80) break;
+        const hits = await walkNames(target.full, String(args.pattern), Math.max(1, 80 - out.length));
+        for (const hit of hits) out.push(target.prefix ? `${target.prefix}/${hit}` : hit);
+      }
+      return out.join('\n') || 'No files.';
     },
   },
   {
@@ -846,10 +868,45 @@ export function globToRegex(pattern: string): RegExp {
   return new RegExp(hasSlash ? `^${regex}$` : `(?:^|/)${regex}$`, 'i');
 }
 
+function resolveSearchTargets(ctx: ToolContext, rawPath?: string): { prefix: string | null; full: string }[] {
+  const target = (rawPath || '').trim();
+  if ((!target || target === '.') && (ctx.roots?.length ?? 0) > 1) {
+    const primary = ctx.roots!.find((r) => r.primary);
+    if (primary) return [{ prefix: null, full: primary.path }];
+    return ctx.roots!.map((r) => ({ prefix: r.label, full: r.path }));
+  }
+  const hit = allowedRoot(ctx, target || '.');
+  if (!hit) throw new Error('That folder is not in this workshop.');
+  return [{ prefix: null, full: hit.full }];
+}
+
+function splitIncludeGlobs(include?: string): string[] {
+  if (!include?.trim()) return [];
+  const out: string[] = [];
+  let cur = '';
+  let depth = 0;
+  for (const ch of include) {
+    if (ch === '{') depth += 1;
+    else if (ch === '}' && depth > 0) depth -= 1;
+    if (depth === 0 && (ch === '|' || ch === ',')) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
 function matchesInclude(rel: string, name: string, include?: string): boolean {
-  if (!include?.trim()) return true;
-  const rx = globToRegex(include.trim());
-  return rx.test(rel.replace(/\\/g, '/')) || rx.test(name);
+  const globs = splitIncludeGlobs(include);
+  if (!globs.length) return true;
+  const normalized = rel.replace(/\\/g, '/');
+  return globs.some((pattern) => {
+    const rx = globToRegex(pattern);
+    return rx.test(normalized) || rx.test(name);
+  });
 }
 
 interface GrepOpts { include?: string; ignoreCase?: boolean; context?: number; filesOnly?: boolean; limit?: number }
@@ -873,7 +930,7 @@ function tryRipgrep(root: string, pattern: string, opts: Required<Pick<GrepOpts,
       for (const dir of SKIP_DIRS) args.push('-g', `!${dir}`);
     }
     if (opts.ignoreCase) args.push('-i');
-    if (opts.include?.trim()) args.push('-g', opts.include.trim());
+    for (const glob of splitIncludeGlobs(opts.include)) args.push('-g', glob);
     if (opts.filesOnly) args.push('-l');
     else if (opts.context > 0) args.push('-C', String(opts.context));
     const cwd = opts.isFile ? path.dirname(root) : root;

@@ -231,4 +231,38 @@ describe('wave 1 tools & visibility', () => {
       store.close();
     }
   });
+
+  it('supports omitted path across multi-project grep/glob and pipe-separated include globs', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-w1-multiroot-'));
+    dirs.push(dir);
+    const repoA = path.join(dir, 'app-web');
+    const repoB = path.join(dir, 'app-api');
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+    fs.writeFileSync(path.join(repoA, 'page.ts'), 'export const busLine = 480;\n', 'utf8');
+    fs.writeFileSync(path.join(repoB, 'notes.md'), 'busLine docs here\n', 'utf8');
+
+    const { store, ctx } = makeCtx(dir);
+    try {
+      const multiCtx = {
+        ...ctx,
+        roots: [
+          { label: 'app-web', path: repoA },
+          { label: 'app-api', path: repoB },
+        ],
+      } as unknown as ToolContext;
+      const grepTool = CODING_TOOLS.find((t) => t.name === 'grep')!;
+      const globTool = CODING_TOOLS.find((t) => t.name === 'glob')!;
+
+      const grepAll = await grepTool.execute({ pattern: 'busLine', include: '*.ts | *.md' }, multiCtx);
+      expect(grepAll).toContain('app-web/page.ts:1:');
+      expect(grepAll).toContain('app-api/notes.md:1:');
+
+      const globAll = await globTool.execute({ pattern: '**/*' }, multiCtx);
+      expect(globAll).toContain('app-web/page.ts');
+      expect(globAll).toContain('app-api/notes.md');
+    } finally {
+      store.close();
+    }
+  });
 });
