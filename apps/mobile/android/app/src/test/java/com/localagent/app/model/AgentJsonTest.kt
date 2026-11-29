@@ -64,7 +64,7 @@ class AgentJsonTest {
         assertEquals(52, snap.prefillPct)
         assertEquals(195.0, snap.tokPerSec!!, 0.01)
         assertEquals("~30s", snap.formatEta())
-        assertEquals("Prefill 52% · ~30s", snap.formatStatus())
+        assertEquals("Cached 4k · Prefill 52% · ~30s", snap.formatStatus())
 
         val mins = AgentJson.prefill(JSONObject("""{"prefillPct":80,"etaSec":75,"done":false}"""))!!
         assertEquals("Prefill 80% · ~1m 15s", mins.formatStatus())

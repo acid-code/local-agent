@@ -223,7 +223,11 @@ fun WorkGroupCard(
                         Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(
-                                    listOfNotNull("Prefill ${activePrefill.prefillPct}%", tps).joinToString(" · "),
+                                    listOfNotNull(
+                                        if (activePrefill.cached >= 1000) "Cached ${activePrefill.cached / 1000}k" else null,
+                                        "Prefill ${activePrefill.prefillPct}%",
+                                        tps,
+                                    ).joinToString(" · "),
                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                     color = AccentMint,
                                     fontWeight = FontWeight.SemiBold,

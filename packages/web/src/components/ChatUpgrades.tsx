@@ -379,7 +379,11 @@ export function BulkDiffCard({ edits, onChanged }: { edits: DiffEdit[]; onChange
           <button type="button" className="bulk-diff-toggle" onClick={() => setSummaryOpen((v) => !v)}>
             {summaryOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
             <span className="bulk-diff-title">
-              <strong>{allFiles.length} {allFiles.length === 1 ? t('file') : t('files')} changed · {groupEntries.length} runs</strong>
+              <strong>
+                {pendingEdits.length === 0
+                  ? `${allFiles.length} ${allFiles.length === 1 ? t('file') : t('files')} kept`
+                  : `${allFiles.length} ${allFiles.length === 1 ? t('file') : t('files')} changed · ${groupEntries.length} runs`}
+              </strong>
             </span>
           </button>
           <span className="diff-stat add">+{totalAdded}</span>

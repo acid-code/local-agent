@@ -359,6 +359,9 @@ describe('append-only prompt for cache-friendly models', () => {
   });
 
   it('compacts bulky finished-run shell outputs and superseded plans once at run boundaries while keeping intra-run prefixes frozen', async () => {
+    const prevCompactPct = process.env.LA_BOUNDARY_COMPACT_PCT;
+    process.env.LA_BOUNDARY_COMPACT_PCT = '10';
+    try {
     const built = await setup();
     built.store.db.prepare('UPDATE models SET context_window = 65536, practical_budget = 32768 WHERE id = ?').run('model_rehearsal');
     const run1 = built.store.createRun({ sessionId: built.session.id, agentId: built.agent.id, configVersion: 1, cursor: { phase: 'done', turn: 2 } });
@@ -406,6 +409,10 @@ describe('append-only prompt for cache-friendly models', () => {
     expect(built.store.getRun(r2.id)!.cursor.digestIds).toEqual(expect.arrayContaining([oldPlan.id, noisyShell.id, oldRead.id, bigFile.id]));
     expect(newPlan.id).toBeTruthy();
     await built.app.close();
+    } finally {
+      if (prevCompactPct === undefined) delete process.env.LA_BOUNDARY_COMPACT_PCT;
+      else process.env.LA_BOUNDARY_COMPACT_PCT = prevCompactPct;
+    }
   });
 });
 

@@ -100,6 +100,7 @@ export class Engine {
   private readonly prewarmControllers = new Map<string, AbortController>();
   private readonly prewarmTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly lastLlamaSlot = new Map<'qwen' | 'uncensored', string>();
+  private readonly lastSlotTaskId = new Map<'qwen' | 'uncensored', number>();
   private readonly gpuGate = new LocalGpuGate();
   extraTools: Tool[] = [];
   /** Set by the routes once OCR is wired: reads an image file for the read_image_text tool. */
@@ -727,8 +728,24 @@ export class Engine {
     return `${kind}_${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}.bin`;
   }
 
+  private async llamaSlotTaskId(providerRow: ProviderRow, signal?: AbortSignal): Promise<number | null> {
+    if (!providerRow.baseUrl || (process.env.VITEST && this.fetchImpl === fetch)) return null;
+    const root = providerRow.baseUrl.replace(/\/+$/, '').replace(/\/v1\/?$/, '');
+    try {
+      const res = await this.fetchImpl(`${root}/slots`, {
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(500)]) : AbortSignal.timeout(500),
+      });
+      if (!res.ok) return null;
+      const slots = await res.json() as { id_task?: unknown }[];
+      const tid = slots[0]?.id_task;
+      return typeof tid === 'number' && Number.isFinite(tid) ? tid : null;
+    } catch {
+      return null;
+    }
+  }
+
   private async llamaSlotAction(providerRow: ProviderRow, action: 'save' | 'restore', filename: string, signal?: AbortSignal): Promise<boolean> {
-    if (!providerRow.baseUrl) return false;
+    if (!providerRow.baseUrl || (process.env.VITEST && this.fetchImpl === fetch)) return false;
     const root = providerRow.baseUrl.replace(/\/+$/, '').replace(/\/v1\/?$/, '');
     try {
       const res = await this.fetchImpl(`${root}/slots/0?action=${action}`, {
@@ -810,6 +827,11 @@ export class Engine {
       }
       const kind = isUncensoredProvider(providerRow) ? 'uncensored' : 'qwen';
       this.lastLlamaSlot.set(kind, ended.sessionId);
+      if (inputTokens >= 4000 || built.messages.length >= 6) {
+        await this.llamaSlotAction(providerRow, 'save', this.slotCacheFile(kind, ended.sessionId), abort.signal);
+      }
+      const taskId = await this.llamaSlotTaskId(providerRow, abort.signal);
+      if (taskId != null) this.lastSlotTaskId.set(kind, taskId);
       return { warmed: true, reason: 'warmed', tokens: inputTokens || undefined };
     } catch {
       return { warmed: false, reason: abort.signal.aborted ? 'aborted' : 'error' };
@@ -1320,6 +1342,12 @@ export class Engine {
         if (prevSlotSession && prevSlotSession !== run.sessionId) {
           await this.llamaSlotAction(providerRow, 'save', this.slotCacheFile(kind, prevSlotSession), signal);
           await this.llamaSlotAction(providerRow, 'restore', this.slotCacheFile(kind, run.sessionId), signal);
+        } else if (current.cursor.turn === 0) {
+          const liveTaskId = await this.llamaSlotTaskId(providerRow, signal);
+          const expectedTaskId = this.lastSlotTaskId.get(kind);
+          if (!prevSlotSession || (liveTaskId != null && expectedTaskId != null && liveTaskId !== expectedTaskId)) {
+            await this.llamaSlotAction(providerRow, 'restore', this.slotCacheFile(kind, run.sessionId), signal);
+          }
         }
         this.lastLlamaSlot.set(kind, run.sessionId);
       }
@@ -1617,6 +1645,10 @@ export class Engine {
       }
       this.store.updateStep(step.id, { status: 'failed', error: message, endedAt: now(), latencyMs: Date.now() - started });
       throw error;
+    }
+    if (!current.cursor.helperId && providerRow && (isLlamaServerProvider(providerRow) || isUncensoredProvider(providerRow))) {
+      const tid = await this.llamaSlotTaskId(providerRow, signal);
+      if (tid != null) this.lastSlotTaskId.set(isUncensoredProvider(providerRow) ? 'uncensored' : 'qwen', tid);
     }
     const split = splitThinking(text);
     text = split.answer;
@@ -2594,8 +2626,15 @@ export class Engine {
         toolName: message.toolName,
         toolTarget: message.toolCallId ? (toolTargetByCallId.get(message.toolCallId) ?? null) : null,
       }));
+    const rawContextTokens = rawContextMessages.reduce((sum, m) => sum + estimateTokens(m.content, tok) + 12, 0)
+      + estimateTokens(system, tok) + toolSchemaTokens;
+    const compactPctRaw = Number(process.env.LA_BOUNDARY_COMPACT_PCT ?? 60);
+    const compactThreshold = Number.isFinite(compactPctRaw) ? Math.max(0, Math.min(100, compactPctRaw)) / 100 : 0.6;
+    const shouldCompactBoundary = !cacheFriendly || rawContextTokens >= fullBudget * compactThreshold;
     const boundary = run.cursor.digestIds === undefined
-      ? selectBoundaryDigests(rawContextMessages, new Set(runMessageIds), effectiveDigestIds)
+      ? (shouldCompactBoundary
+          ? selectBoundaryDigests(rawContextMessages, new Set(runMessageIds), effectiveDigestIds)
+          : { digestIds: effectiveDigestIds ?? [], supersededIds: prevRun?.cursor.supersededIds ?? [] })
       : { digestIds: effectiveDigestIds ?? [], supersededIds: run.cursor.supersededIds ?? [] };
     const toolDeduction = toolSchemaTokens <= fullBudget * 0.35 ? toolSchemaTokens : 0;
     const plan = planContext({

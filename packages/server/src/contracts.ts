@@ -99,6 +99,7 @@ const toolSchemas: Record<string, z.ZodTypeAny> = {
     command: z.string().min(1),
     cwd: z.string().optional().describe('Project label when multiple projects are attached, or "workspace" for files in your own workspace.'),
     use_vpn: z.boolean().optional().describe('Optional (default false). ONLY set true when the user explicitly asks to route through VPN or a site is geo-blocked.'),
+    timeout_sec: z.number().min(10).max(900).optional().describe('Optional timeout in seconds (10-900, default 600). Use higher values for heavy builds like Gradle/Android.'),
     why: z.string().optional().describe('Optional 3-8 word intent shown in the step log.'),
   }),
   write_file: z.object({

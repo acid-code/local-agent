@@ -437,6 +437,7 @@ export const BUILTIN_TOOLS: Tool[] = [
       command: { type: 'string' },
       cwd: { type: 'string', description: 'Project label (e.g. "local-agent") or "workspace". Your command already starts in that project root — do not cd into /data/repos/....' },
       use_vpn: { type: 'boolean', description: 'Optional (default false). ONLY set true when the user explicitly asks to route through VPN or a site is geo-blocked. Never enable for normal commands or web requests.' },
+      timeout_sec: { type: 'number', description: 'Optional timeout in seconds (10-900, default 600). Use higher values for heavy builds like Gradle/Android.' },
       why: { type: 'string', description: 'Optional 3-8 word intent shown in the step log.' },
     }, ['command']),
     mutates: (args) => assessCommand(String(args.command || '')) !== 'ok',
@@ -467,10 +468,13 @@ export const BUILTIN_TOOLS: Tool[] = [
         const noProxy = 'localhost,127.0.0.1,host.docker.internal,.local';
         effectiveCommand = `export HTTP_PROXY='${safeProxy}' HTTPS_PROXY='${safeProxy}' http_proxy='${safeProxy}' https_proxy='${safeProxy}' NO_PROXY='${noProxy}' no_proxy='${noProxy}'; ${command}`;
       }
+      const cmdTimeoutMs = typeof args.timeout_sec === 'number' && Number.isFinite(args.timeout_sec)
+        ? Math.min(900_000, Math.max(10_000, Math.round(args.timeout_sec * 1000)))
+        : shellTimeoutMs();
       if (ctx.sandbox !== 'host' && ctx.docker.available() && ctx.workbench && workbenchEnabled()) {
         const shellId = ctx.computer?.startShell({ runId: ctx.runId ?? null, persona: ctx.agent.name, command });
         try {
-          const result = await ctx.workbench.run(effectiveCommand, cwd, shellTimeoutMs(), {
+          const result = await ctx.workbench.run(effectiveCommand, cwd, cmdTimeoutMs, {
             onOutput: (chunk) => {
               ctx.onOutput?.(chunk);
               if (shellId) ctx.computer?.appendShellOutput(shellId, chunk);
@@ -511,7 +515,7 @@ export const BUILTIN_TOOLS: Tool[] = [
             PidsLimit: 1024,
             Init: true,
           },
-        }, shellTimeoutMs());
+        }, cmdTimeoutMs);
         ctx.computer?.recordShell({ runId: ctx.runId ?? null, persona: ctx.agent.name, command, output: result.output, code: result.code });
         return `exit ${result.code}\n${clipToolOutput(result.output)}`;
       }
@@ -848,8 +852,8 @@ export function clipToolOutput(text: string, maxChars = 12_000): string {
   return `${text.slice(0, head)}\n\n... [${omitted.toLocaleString('en-US')} characters omitted to protect context] ...\n\n${text.slice(-tail)}`;
 }
 
-/** Shell commands (tests, builds, installs) often need minutes; 30s killed them. LA_SHELL_TIMEOUT_MS to change. */
+/** Shell commands (tests, builds, installs) often need minutes; default 10m. LA_SHELL_TIMEOUT_MS to change. */
 export function shellTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   const value = Number(env.LA_SHELL_TIMEOUT_MS);
-  return Number.isFinite(value) && value >= 5_000 ? Math.min(value, 60 * 60_000) : 5 * 60_000;
+  return Number.isFinite(value) && value >= 5_000 ? Math.min(value, 60 * 60_000) : 10 * 60_000;
 }

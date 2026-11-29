@@ -52,8 +52,8 @@ describe('trace', () => {
     expect(traceSummary(steps)).toMatchObject({ steps: 3, failures: 1, totalMs: 31801 });
   });
   it('gives shell commands minutes, not 30 seconds', () => {
-    expect(shellTimeoutMs({})).toBe(300_000);
+    expect(shellTimeoutMs({})).toBe(600_000);
     expect(shellTimeoutMs({ LA_SHELL_TIMEOUT_MS: '900000' })).toBe(900_000);
-    expect(shellTimeoutMs({ LA_SHELL_TIMEOUT_MS: '10' })).toBe(300_000);
+    expect(shellTimeoutMs({ LA_SHELL_TIMEOUT_MS: '10' })).toBe(600_000);
   });
 });

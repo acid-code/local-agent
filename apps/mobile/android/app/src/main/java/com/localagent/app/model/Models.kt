@@ -114,7 +114,8 @@ data class PrefillSnapshot(
 
     fun formatStatus(): String {
         val eta = formatEta()
-        return if (eta != null) "Prefill ${prefillPct}% · $eta" else "Prefill ${prefillPct}%"
+        val cachedPrefix = if (cached >= 1000) "Cached ${cached / 1000}k · " else ""
+        return if (eta != null) "${cachedPrefix}Prefill ${prefillPct}% · $eta" else "${cachedPrefix}Prefill ${prefillPct}%"
     }
 }
 

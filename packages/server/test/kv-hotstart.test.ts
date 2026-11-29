@@ -116,19 +116,24 @@ describe('KV hot-start warmup, static-first prefix ordering, and Superpowers ski
     await built.app.close();
   });
 
-  it('prewarms the next-turn prompt for llama-server with compacted finished shell outputs and no old reasoning', async () => {
+  it('preserves KV prefix below LA_BOUNDARY_COMPACT_PCT, compacts + saves slot above threshold, and strips old reasoning', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-prewarm-next-')); dirs.push(dir);
     const calls: { url: string; body: Record<string, unknown> }[] = [];
+    const slotActions: { url: string; body: Record<string, unknown> }[] = [];
     const mockFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith('/slots')) {
-        return new Response(JSON.stringify([{ id: 0, is_processing: false }]), { status: 200 });
+        return new Response(JSON.stringify([{ id: 0, is_processing: false, id_task: 42 }]), { status: 200 });
+      }
+      if (url.includes('/slots/0?action=')) {
+        slotActions.push({ url, body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown> });
+        return new Response('ok', { status: 200 });
       }
       if (url.endsWith('/chat/completions')) {
         calls.push({ url, body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown> });
         const sse = [
           'data: {"choices":[{"index":0,"delta":{"content":"ready"},"finish_reason":null}]}',
-          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":950,"completion_tokens":1}}',
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4500,"completion_tokens":1}}',
           'data: [DONE]',
           '',
         ].join('\n\n');
@@ -151,16 +156,79 @@ describe('KV hot-start warmup, static-first prefix ordering, and Superpowers ski
     built.store.insertMessage({ sessionId: session.id, role: 'tool', content: `BUILD_START\n${'log output line\n'.repeat(160)}BUILD_END`, toolCallId: 'sh1', toolName: 'shell', toolCalls: null, agentId: agent.id, runId: endedRun.id, imageUrl: null, routingNote: null });
     built.store.insertMessage({ sessionId: session.id, role: 'assistant', thinking: 'Internal old thought that should be stripped next turn.', content: 'Build complete.', toolCallId: null, toolName: null, toolCalls: null, agentId: agent.id, runId: endedRun.id, imageUrl: null, routingNote: null });
 
-    const res = await built.engine.prewarmSessionNextTurn(endedRun);
-    expect(res).toEqual({ warmed: true, reason: 'warmed', tokens: 950 });
+    // 1. Below 60% threshold: keep prior tool output intact so KV cache stays 100% hit.
+    const res1 = await built.engine.prewarmSessionNextTurn(endedRun);
+    expect(res1).toEqual({ warmed: true, reason: 'warmed', tokens: 4500 });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.body).toMatchObject({ max_tokens: 1, cache_prompt: true, model: 'qwen3.6' });
-    const sentMsgs = calls[0]!.body.messages as { role: string; content: string; reasoning_content?: string }[];
-    expect(sentMsgs.some((m) => m.role === 'tool' && m.content.includes('digest:'))).toBe(true);
-    expect(sentMsgs.some((m) => Boolean(m.reasoning_content))).toBe(false);
+    const sent1 = calls[0]!.body.messages as { role: string; content: string; reasoning_content?: string }[];
+    expect(sent1.some((m) => m.role === 'tool' && m.content.includes('BUILD_START'))).toBe(true);
+    expect(sent1.some((m) => m.role === 'tool' && m.content.includes('digest:'))).toBe(false);
+    expect(sent1.some((m) => Boolean(m.reasoning_content))).toBe(false);
+    expect(slotActions.some((s) => s.url.includes('action=save') && String(s.body.filename).includes(session.id))).toBe(true);
+
+    // 2. Above threshold: compact prior tool outputs AND save slot.
+    const prevPct = process.env.LA_BOUNDARY_COMPACT_PCT;
+    process.env.LA_BOUNDARY_COMPACT_PCT = '1';
+    try {
+      const res2 = await built.engine.prewarmSessionNextTurn(endedRun);
+      expect(res2).toEqual({ warmed: true, reason: 'warmed', tokens: 4500 });
+      expect(calls).toHaveLength(2);
+      const sent2 = calls[1]!.body.messages as { role: string; content: string }[];
+      expect(sent2.some((m) => m.role === 'tool' && m.content.includes('digest:'))).toBe(true);
+    } finally {
+      if (prevPct === undefined) delete process.env.LA_BOUNDARY_COMPACT_PCT;
+      else process.env.LA_BOUNDARY_COMPACT_PCT = prevPct;
+    }
+
     // Ensure prewarm did not leave phantom run_steps rows behind:
     expect(built.store.listSteps(`prewarm_${endedRun.id}`)).toHaveLength(0);
 
+    await built.app.close();
+  });
+
+  it('restores saved KV slot on turn 0 when external llama-server id_task changes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-slot-restore-')); dirs.push(dir);
+    let currentTaskId = 10;
+    const slotCalls: { url: string; body: Record<string, unknown> }[] = [];
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/slots')) {
+        return new Response(JSON.stringify([{ id: 0, is_processing: false, id_task: currentTaskId }]), { status: 200 });
+      }
+      if (url.includes('/slots/0?action=')) {
+        slotCalls.push({ url, body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown> });
+        return new Response('ok', { status: 200 });
+      }
+      if (url.endsWith('/chat/completions')) {
+        const sse = [
+          'data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}',
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":1}}',
+          'data: [DONE]',
+          '',
+        ].join('\n\n');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      return new Response('ok', { status: 200 });
+    }) as typeof fetch;
+
+    const built = await buildApp({ dataDir: dir, startScheduler: false, serveWeb: false, fetchImpl: mockFetch });
+    const setupRes = await built.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'asaf', password: ['fixture', 'owner', '13'].join('-') } });
+    const cookies = { la_session: setupRes.cookies.find((c) => c.name === 'la_session')!.value };
+    built.store.db.prepare(`INSERT OR REPLACE INTO providers (id, kind, name, base_url, api_key_env, enabled, created_at) VALUES ('prov_llama', 'openai_compat', 'llama-server', 'http://127.0.0.1:8080/v1', NULL, 1, datetime('now'))`).run();
+    built.store.db.prepare(`INSERT OR REPLACE INTO models (id, provider_id, name, api_name, profile_id, tokenizer, context_window, practical_budget, strategy, size_class, is_local, modalities, strengths, typical_q4_gib, notes, source, enabled) VALUES ('model_qwen_test', 'prov_llama', 'Qwen3.6 Test', 'qwen3.6', 'qwen3.6', 'qwen', 131072, 120000, 'default', 'large', 1, '["text"]', '["general"]', 24, '', 'llama-server', 1)`).run();
+    const agent = (await built.app.inject({ method: 'POST', url: '/api/agents', cookies, payload: { name: 'SlotRestorer', systemPrompt: 'Static base prompt.', toolAllowlist: ['read_file'], modelId: 'model_qwen_test' } })).json().agent as { id: string; ownerId: string };
+    const session = built.store.createSession({ agentId: agent.id, ownerId: agent.ownerId });
+
+    const r1 = await built.engine.startTurn({ sessionId: session.id, agentId: agent.id, content: 'turn 1' });
+    while (!['completed', 'failed'].includes(built.store.getRun(r1.id)?.status ?? '')) await new Promise((r) => setTimeout(r, 15));
+
+    // External eviction happened (id_task changed on llama-server): next turn on same session must restore saved slot.
+    currentTaskId = 99;
+    const r2 = await built.engine.startTurn({ sessionId: session.id, agentId: agent.id, content: 'continue' });
+    while (!['completed', 'failed'].includes(built.store.getRun(r2.id)?.status ?? '')) await new Promise((r) => setTimeout(r, 15));
+
+    expect(slotCalls.some((s) => s.url.includes('action=restore') && String(s.body.filename).includes(session.id))).toBe(true);
     await built.app.close();
   });
 });
