@@ -591,9 +591,9 @@ export const CODING_TOOLS: Tool[] = [
       const installed = await detectCodingClis();
       const wanted = String(args.cli || installed[0] || '');
       if (!wanted || !installed.includes(wanted)) {
-        return installed.length
+        throw new Error(installed.length
           ? `Installed coding CLIs: ${installed.join(', ')}. Pass cli as one of those.`
-          : 'No coding CLI is installed (looked for cursor-agent, claude, aider, codex). The built-in edit tools still work.';
+          : 'No coding CLI is installed (looked for cursor-agent, claude, aider, codex). Do not call handoff_cli again; use the built-in tools instead.');
       }
       return runCli(wanted, String(args.prompt), ctx.workspace, ctx.signal);
     },

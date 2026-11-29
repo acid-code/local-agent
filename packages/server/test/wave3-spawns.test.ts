@@ -244,4 +244,60 @@ describe('wave 3 spawns 2.0: role-scoped helpers, live streaming, and worktree i
       await built.app.close();
     }
   });
+
+  it('gives external research helpers web_search + web_fetch and rejects uninstalled CLI helpers upfront', async () => {
+    const built = await setupWithFastAndMain((req) => {
+      const allUsers = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content)).join('\n');
+      if (allUsers.includes('Role: research')) {
+        return { text: 'Found GTFS and Moovit details.' };
+      }
+      return { text: 'Parent done.' };
+    });
+
+    try {
+      const run = await built.engine.startTurn({
+        sessionId: built.session.id,
+        agentId: built.agent.id,
+        content: 'Research Israeli bus transit APIs for the mobile app',
+        wait: true,
+      });
+      expect(run.status).toBe('completed');
+
+      const ctx = {
+        agent: built.store.getAgent(built.agent.id)!,
+        workspace: built.agent.workspacePath,
+        signal: new AbortController().signal,
+        docker: null as never,
+        workbench: null,
+        browser: null as never,
+        computer: null,
+        vpn: null,
+        fetchImpl: fetch,
+        searxngUrl: '',
+        sandbox: 'docker-or-host' as const,
+        store: built.store,
+        depth: 0,
+        sessionId: built.session.id,
+        runId: run.id,
+      };
+      const external = await built.engine.autonomy.spawn(ctx, {
+        role: 'research',
+        goal: 'Find free APIs for Israeli public transportation/bus data (Egged, Dan, Kavim). Check Moovit pricing and 2026 options.',
+      });
+      await built.engine.autonomy.wait(built.session.id, [external.id], 5, new AbortController().signal);
+      const fastReq = built.seen.find((r) => r.model === 'qwen3.5:4b' && r.noThink);
+      expect(fastReq).toBeDefined();
+      expect(fastReq!.toolNames).toContain('web_search');
+      expect(fastReq!.toolNames).toContain('web_fetch');
+      expect(external.tools).toEqual(['read_file', 'grep', 'glob', 'list_dir', 'web_search', 'web_fetch']);
+
+      await expect(built.engine.autonomy.spawn(ctx, {
+        role: 'research',
+        goal: 'Find transit APIs',
+        cli: 'opencode',
+      })).rejects.toThrow(/coding CLI.*not installed|No external coding CLI/i);
+    } finally {
+      await built.app.close();
+    }
+  });
 });

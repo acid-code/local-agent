@@ -288,6 +288,75 @@ describe('append-only prompt for cache-friendly models', () => {
     expect(toolMsg.content).toContain('line 80:');
     await built.app.close();
   });
+
+  it('conserves earlier turns in a brand-new chat even when Run 1 saved historyFloorId as empty string', async () => {
+    const built = await setup();
+    built.provider.steps = [
+      { text: 'Great idea for an Israeli bus alert app!' },
+      { text: 'Yes, I can build that bus alert app now.' },
+      { text: 'I will focus on Egged lines 480 and 405 first.' },
+    ];
+
+    const r1 = await built.engine.startTurn({ sessionId: built.session.id, agentId: built.agent.id, content: 'What do you think of a bus alert mobile app?' });
+    await waitFor(() => ['completed', 'failed'].includes(built.store.getRun(r1.id)?.status ?? ''));
+    expect(built.store.getRun(r1.id)!.status).toBe('completed');
+    expect(built.store.getRun(r1.id)!.cursor.historyFloorId).toBe('');
+
+    const r2 = await built.engine.startTurn({ sessionId: built.session.id, agentId: built.agent.id, content: 'Can you make the app?' });
+    await waitFor(() => ['completed', 'failed'].includes(built.store.getRun(r2.id)?.status ?? ''));
+    expect(built.store.getRun(r2.id)!.status).toBe('completed');
+
+    const r3 = await built.engine.startTurn({ sessionId: built.session.id, agentId: built.agent.id, content: 'Start with Egged lines.' });
+    await waitFor(() => ['completed', 'failed'].includes(built.store.getRun(r3.id)?.status ?? ''));
+    expect(built.store.getRun(r3.id)!.status).toBe('completed');
+
+    expect(built.provider.calls.length).toBe(3);
+    const [c1, c2, c3] = built.provider.calls;
+    expect(c2!.some((m) => m.role === 'user' && m.content.includes('bus alert mobile app'))).toBe(true);
+    expect(c2!.some((m) => m.role === 'assistant' && m.content.includes('Israeli bus alert app'))).toBe(true);
+    expect(c2!.slice(0, c1!.length)).toEqual(c1);
+    expect(built.store.getRun(r2.id)!.cursor.historyFloorId).toBe(built.store.getRun(r1.id)!.cursor.userMessageId);
+
+    expect(c3!.some((m) => m.role === 'user' && m.content.includes('bus alert mobile app'))).toBe(true);
+    expect(c3!.some((m) => m.role === 'assistant' && m.content.includes('build that bus alert app now'))).toBe(true);
+    expect(c3!.slice(0, c2!.length)).toEqual(c2);
+    await built.app.close();
+  });
+
+  it('clamps Ollama helper budgetOverride to 8192 before deducting tool schemas', async () => {
+    const built = await setup();
+    built.store.upsertProvider({ id: 'prov_ollama', kind: 'openai_compat', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', enabled: true });
+    built.store.upsertModel({
+      id: 'm_fast_8k', providerId: 'prov_ollama', name: 'qwen3.5:4b', apiName: 'qwen3.5:4b', profileId: 'p',
+      tokenizer: 'approx', contextWindow: 8192, practicalBudget: 8192, strategy: 'rolling', sizeClass: 'small',
+      local: true, modalities: ['text'], strengths: ['chat'], typicalQ4GiB: 3.4, priceIn: 0, priceOut: 0, notes: '',
+      parameterSize: '4B', family: 'qwen3', source: 'discovered', embedding: false, freeTier: null, enabled: true,
+    } as never);
+    // Keep cacheFriendly false on Ollama helper just like production.
+    (built.engine as unknown as { cacheFriendly: () => boolean }).cacheFriendly = () => false;
+    const bigText = 'x'.repeat(16_000);
+    for (let i = 0; i < 4; i += 1) {
+      built.store.insertMessage({ sessionId: built.session.id, role: 'user', content: `q${i}: ${bigText.slice(0, 3500)}`, toolCallId: null, toolName: null, toolCalls: null, agentId: built.agent.id, runId: null, imageUrl: null, routingNote: null });
+      built.store.insertMessage({ sessionId: built.session.id, role: 'assistant', content: `a${i}: ${bigText.slice(0, 3500)}`, toolCallId: null, toolName: null, toolCalls: null, agentId: built.agent.id, runId: null, imageUrl: null, routingNote: null });
+    }
+    built.provider.steps = [{ text: 'Helper answer.' }];
+    const row = await built.engine.startTurn({
+      sessionId: built.session.id,
+      agentId: built.agent.id,
+      modelId: 'm_fast_8k',
+      content: 'Summarize findings concisely.',
+      depth: 1,
+      background: true,
+      cursorExtras: { helperId: 'hlp_test_8k', budgetOverride: 16_384, noThink: true, toolSubset: ['read_file', 'grep', 'glob', 'list_dir', 'web_search', 'web_fetch'] },
+    });
+    await waitFor(() => ['completed', 'failed'].includes(built.store.getRun(row.id)?.status ?? ''));
+    expect(built.store.getRun(row.id)!.status).toBe('completed');
+    const modelStep = built.store.listSteps(row.id).find((s) => s.kind === 'model')!;
+    const breakdown = (modelStep.input as { breakdown: { budget: number; used: number } }).breakdown;
+    expect(breakdown.budget).toBeLessThanOrEqual(8192 - 2048);
+    expect(breakdown.used).toBeLessThanOrEqual(8192 - 2048);
+    await built.app.close();
+  });
 });
 
 describe('cache stats in the trace and monitor', () => {

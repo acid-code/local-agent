@@ -7,6 +7,7 @@ import type { RunCursor } from '@local-agent/shared';
 import { OWNER_ID, foreignPath } from './accounts.js';
 import type { Bus } from './bus.js';
 import { chatWorkspacePaths, getChatWorkspaces, setChatWorkspaces } from './chat-workspaces.js';
+import { detectCodingClis } from './coding.js';
 import { OLLAMA_SIDE_MAX_GIB, isLlamaServerProvider, isNonChatModel, isOllamaProvider, isUncensoredProvider, modelGiB } from './coexist.js';
 import type { ModelRow, RunRow, Store } from './db.js';
 import type { Tool, ToolContext } from './tools.js';
@@ -307,6 +308,15 @@ export class Autonomy {
     if (cli && !/^(claude|codex|gemini|aider|opencode|qwen)(?:[-_\w.]*)?$/i.test(cli)) {
       throw new Error(`cli is only for coding CLIs (claude, codex, gemini, aider, opencode). To run "${cli.slice(0, 60)}", call the shell tool directly (or omit cli so the helper uses shell directly).`);
     }
+    if (cli) {
+      const installed = await detectCodingClis();
+      if (!installed.length) {
+        throw new Error('No external coding CLI (cursor-agent, claude, aider, codex) is installed on this machine. Omit "cli" and spawn a normal research/coder helper using the built-in tools instead.');
+      }
+      if (!installed.includes(cli)) {
+        throw new Error(`Coding CLI "${cli}" is not installed. Installed CLIs: ${installed.join(', ')}. Pass one of those or omit "cli" to use the built-in tools.`);
+      }
+    }
     const effectiveTier = input.tier ?? (role === 'coder' ? 'main' : 'fast');
     const defaultSteps = role === 'verify' ? 6 : role === 'coder' ? 12 : HELPER_LIMITS.defaultSteps;
     const maxSteps = Math.max(1, Math.min(HELPER_LIMITS.maxSteps, Math.floor(input.maxSteps || defaultSteps)));
@@ -315,7 +325,10 @@ export class Autonomy {
     let tools = input.tools?.length ? input.tools.map(String).filter((name) => !HELPER_DENIED.includes(name)) : null;
     if (!tools && !cli) {
       if (role === 'research') {
-        const wantsWeb = /\b(web|url|https?:|docs|online|latest|current|article|site|fetch)\b/i.test(`${task} ${scopeText}`);
+        const researchText = `${task} ${scopeText}`;
+        const explicitWeb = /\b(web|internet|url|https?:|docs|online|latest|current|article|site|fetch|api|apis|pricing|free\s+tier|open\s+data|government|transit|provider|vendors?|compare|alternatives?|202[4-9]|203\d)\b|\.(?:com|org|net|io|dev|gov|ai|co|il|uk|eu)\b/i.test(researchText);
+        const explicitLocal = /\b(local|repo|repository|codebase|workspace|directory|folder)\b|\b[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|md|json|ya?ml|toml|css|html|sql|sh)\b|(?:^|[\s(])(?:\.\/|\/|src\/|packages\/|apps\/|docs\/)/i.test(researchText);
+        const wantsWeb = explicitWeb || !explicitLocal;
         tools = wantsWeb ? ['read_file', 'grep', 'glob', 'list_dir', 'web_search', 'web_fetch'] : ['read_file', 'grep', 'glob', 'list_dir'];
       } else if (role === 'verify') {
         tools = ['shell', 'read_file', 'grep'];

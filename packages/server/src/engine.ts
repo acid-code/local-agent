@@ -37,7 +37,7 @@ import type { DockerCtl } from './docker.js';
 import { indexText, retrieve, type VectorIndex } from './embeddings.js';
 import { computePrefillSnapshot, countGeminiTokens, maxTokensFor, ollamaNumCtx, providerFor, samplingFor, type ModelProvider, type PrefillSnapshot } from './providers.js';
 import type { Settings } from './settings.js';
-import { CODING_TOOLS, readPlan, replacePlan } from './coding.js';
+import { CODING_TOOLS, detectCodingClis, readPlan, replacePlan } from './coding.js';
 import { formatCitations, searchKnowledge } from './kb.js';
 import { kbSearchTool, loadSkillTool, setFocusTool, toolsFor, type Tool, type ToolContext } from './tools.js';
 import { COMPACT_CODING_TOOLS, CORE_TOOLS, LEAN_MIN_TOOLS, SEED_TOOLS, STABLE_FULL_MENU_MAX, findToolsTool, leanMenuEnabled, rankTools } from './toolsearch.js';
@@ -1524,7 +1524,8 @@ export class Engine {
         this.store.updateStep(step.id, { status: 'failed', error: why, output: reasoningText ? { reasoning: reasoningText.slice(0, 4000) } : null, endedAt: now(), latencyMs: Date.now() - started });
         this.store.addLog('warn', why, undefined, 'providers');
         const freshEmpty = this.store.getRun(run.id);
-        this.store.updateRun(run.id, { cursor: { ...current.cursor, ...(freshEmpty?.cursor.steering ? { steering: freshEmpty.cursor.steering } : {}), emptyRetry: true, noThink: true, ...(degenerateMatch ? { safeSampling: true } : {}), phase: 'model' } });
+        const dropToolsOnRetry = built.plan.breakdown.remaining < 512 || Boolean(current.cursor.helperId && viaOllama);
+        this.store.updateRun(run.id, { cursor: { ...current.cursor, ...(freshEmpty?.cursor.steering ? { steering: freshEmpty.cursor.steering } : {}), emptyRetry: true, noThink: true, ...(dropToolsOnRetry ? { noTools: true } : {}), ...(degenerateMatch ? { safeSampling: true } : {}), phase: 'model' } });
         return;
       }
       emptyAnswerFailed = true;
@@ -1841,6 +1842,19 @@ export class Engine {
         completed.add(call.id);
         this.bumpTools(run.id, completed);
         continue;
+      }
+      if (call.name === 'handoff_cli') {
+        const installed = await detectCodingClis();
+        const wanted = String(args.cli || installed[0] || '');
+        if (!installed.length || !wanted || !installed.includes(wanted)) {
+          const msg = installed.length
+            ? `Coding CLI "${wanted}" is not installed. Installed coding CLIs: ${installed.join(', ')}. Pass cli as one of those or use the built-in tools instead.`
+            : 'No external coding CLI (cursor-agent, claude, aider, codex) is installed on this machine. Do not call handoff_cli again; use the built-in tools instead.';
+          this.persistTool(run, call, msg, 'failed');
+          completed.add(call.id);
+          this.bumpTools(run.id, completed);
+          continue;
+        }
       }
       let reason = tool.approval(args, toolContext);
       const risk = riskOf(call.name, args, reason);
@@ -2314,12 +2328,16 @@ export class Engine {
       ? estimateTokens(JSON.stringify(menuTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))), tok)
       : 0;
     const optionalParts = [{ label: 'knowledge base passages', text: kbNote }, { label: 'workshop brief', text: workshopNote }, { label: 'skills catalog', text: skillNote }].filter((part) => part.text.trim());
+    const providerForBudget = this.store.getProvider(model.providerId);
+    const helperOllamaCap = Boolean(run.cursor.helperId && providerForBudget && isOllamaProvider(providerForBudget));
+    const rawBudget = run.cursor.budgetOverride || budget;
+    const fullBudget = Math.min(model.contextWindow, rawBudget, helperOllamaCap ? 8192 : Number.POSITIVE_INFINITY);
     const frozen = cacheFriendly && run.cursor.frozen?.modelId === model.id ? run.cursor.frozen : undefined;
     const wsSig = session
       ? chatWorkspacePaths(this.store, run.sessionId, session.ownerId || OWNER_ID).map((w) => w.label).sort().join(',')
       : '';
     const prevRun = cacheFriendly && !frozen
-      ? this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.agentId === agent.id && r.cursor.frozen?.modelId === model.id)
+      ? this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.parentRunId === run.parentRunId && r.agentId === agent.id && r.cursor.frozen?.modelId === model.id)
       : undefined;
     const canReuseSessionPrefix = Boolean(
       prevRun?.cursor.frozen
@@ -2336,15 +2354,15 @@ export class Engine {
         turnContext = prevRun.cursor.frozen.turnContext;
       } else {
         const parts = [chatWorkspaces.trim(), compactManifest.trim(), routerNote.trim(), ...optionalParts.map((part) => part.text.trim())];
-        const cap = (run.cursor.budgetOverride || budget) * 0.4;
+        const cap = fullBudget * 0.4;
         while (parts.length > 1 && estimateTokens(parts.join('\n\n'), tok) > cap) parts.pop();
         turnContext = parts.filter(Boolean).join('\n\n');
       }
     }
     const effectiveHistoryFloorId = run.cursor.historyFloorId !== undefined
       ? run.cursor.historyFloorId
-      : (canReuseSessionPrefix && prevRun?.cursor.historyFloorId !== undefined
-          && (prevRun.cursor.historyFloorId === '' || messages.some((m) => m.id === prevRun.cursor.historyFloorId))
+      : (canReuseSessionPrefix && prevRun?.cursor.historyFloorId
+          && messages.some((m) => m.id === prevRun.cursor.historyFloorId)
         ? prevRun.cursor.historyFloorId
         : undefined);
     const effectiveDigestIds = run.cursor.digestIds ?? (canReuseSessionPrefix ? prevRun?.cursor.digestIds : undefined);
@@ -2366,10 +2384,9 @@ export class Engine {
     const notesTokens = pinnedNotes.reduce((sum, note) => sum + estimateTokens(note.text, tok) + 8, 0);
     const turnContextTokens = turnContext ? estimateTokens(turnContext, tok) + 16 : 0;
     const runMessageIds = messages.filter((message) => !isMidRunSteering(message) && (message.runId === run.id || message.id === user?.id)).map((message) => message.id);
-    const fullBudget = run.cursor.budgetOverride || budget;
     const toolDeduction = toolSchemaTokens <= fullBudget * 0.35 ? toolSchemaTokens : 0;
     const plan = planContext({
-      strategy, contextWindow: model.contextWindow, practicalBudget: fullBudget - turnContextTokens - notesTokens - toolDeduction, outputReserve: settings.outputReserveTokens,
+      strategy, contextWindow: model.contextWindow, practicalBudget: Math.max(settings.outputReserveTokens + 512, fullBudget - turnContextTokens - notesTokens - toolDeduction), outputReserve: settings.outputReserveTokens,
       system, optional: cacheFriendly ? [] : optionalParts,
       pinned: notes.filter((note) => note.pinned).map((note) => note.content),
       summaries, retrieved, tokenizer: tok,
@@ -2424,7 +2441,7 @@ export class Engine {
     // planContext receives practicalBudget minus tool schemas/notes so it reserves room for them when packing messages,
     // while breakdown.used ALREADY includes toolSchemaTokens in personaAndTools. Restore the full usable budget for the
     // UI breakdown so tool schemas are never double-counted (dropping the denominator from 31k -> 23k mid-run).
-    const fullUsableBudget = Math.max(plan.breakdown.budget, Math.min(model.contextWindow, budget) - settings.outputReserveTokens);
+    const fullUsableBudget = Math.max(plan.breakdown.budget, fullBudget - settings.outputReserveTokens);
     const uiBreakdown = {
       ...plan.breakdown,
       budget: fullUsableBudget,
