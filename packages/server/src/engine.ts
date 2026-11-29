@@ -674,7 +674,7 @@ export class Engine {
       ? `\n\nAvailable teammates you can consult or delegate to: ${teamList.slice(0, 12).map((t) => `${t.name}${t.title ? ` (${t.title})` : ''}`).join(', ')}.`
       : '';
     const searchPart = offered.some((t) => t.name === 'web_search')
-      ? '\n\nWeb lookup rule: call web_search (SearXNG) first to discover real URLs and facts; never invent URLs. When opening a website, store/shopping page (AliExpress, Amazon, eBay, etc.), product listing, live prices, JS-heavy page, or whenever the user asks to browse/surf/open a site, prefer browse (live browser) instead of web_fetch. Reserve web_fetch for lightweight static articles, manuals, or docs. If web_fetch returns nav chrome, missing prices, empty text, or a block/403, switch immediately to browse — do not keep calling web_fetch.'
+      ? '\n\nWeb lookup rule: call web_search (SearXNG) first to discover real URLs and facts; never invent URLs. When opening a website, store/shopping page (AliExpress, Amazon, eBay, etc.), product listing, live prices, JS-heavy page, or whenever the user asks to browse/surf/open a site, prefer browse (live browser) instead of web_fetch. Reserve web_fetch for lightweight static articles, manuals, or docs. For raw JSON/REST API endpoints, prefer web_fetch or shell (curl ... | head -c 2000) instead of browse. If web_fetch returns nav chrome, missing prices, empty text, or a block/403, switch immediately to browse — do not keep calling web_fetch.'
       : '';
     const systemPrompt = `${staticSystem}${teamPart}${searchPart}${CITE_HINT}${HONESTY_RULE}${TASKS_HINT}`;
     const toolDefs = offered.map((t) => ({
@@ -1839,7 +1839,16 @@ export class Engine {
         const start = text.indexOf('{');
         const end = text.lastIndexOf('}');
         if (start < 0 || end < start) throw new Error('Repair did not return JSON.');
-        return JSON.parse(text.slice(start, end + 1));
+        const repaired = JSON.parse(text.slice(start, end + 1)) as unknown;
+        if (!repaired || typeof repaired !== 'object' || Array.isArray(repaired)) return repaired;
+        // Never lose valid fields the original call already supplied if the repair model omits them.
+        const merged: Record<string, unknown> = { ...args };
+        for (const [k, v] of Object.entries(repaired as Record<string, unknown>)) {
+          if (v !== undefined && v !== null && !(typeof v === 'string' && !v.trim() && typeof args[k] === 'string' && String(args[k]).trim())) {
+            merged[k] = v;
+          }
+        }
+        return merged;
       });
       if (!checked.ok) {
         this.store.addStep({ runId: run.id, kind: 'contract', name: call.name, status: 'failed', input: args, output: checked.error, toolCallId: call.id, turn: run.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: checked.error, startedAt: now() });
@@ -2369,7 +2378,9 @@ export class Engine {
       : run.cursor.stage === 'implement'
         ? '\n\nEXECUTE STAGE: the plan is saved and editing tools are unlocked. Work through the plan steps methodically (marking each step doing and done with evidence via plan({ itemId: "1", status: "done", evidence: "..." })), spawn research/verify/coder helpers when helpful, verify your checks, then summarize what changed, what was verified, and main points to keep in mind for the future.'
         : '';
-    const skillNote = skillCatalog(this.store, agent.id, user?.content ?? '');
+    const cacheFriendly = this.cacheFriendly(model);
+    const compactCoding = this.isCompactCoding(agent, session?.mode, run, model, settings);
+    const skillNote = skillCatalog(this.store, agent.id, user?.content ?? '', { compactCoding });
     const hasKb = this.hasKnowledge(agent.id);
     const kbHint = hasKb ? '\n\nA knowledge base of the owner\'s documents is attached. When a question could be answered from it, call kb_search first and cite the numbered sources.' : '';
     const kbNote = hasKb ? await this.knowledgeNote(agent.id, user?.content ?? '') : '';
@@ -2377,8 +2388,6 @@ export class Engine {
     const memoryNote = agent.memoryEnabled ? memoryBrief(this.store, agent.id) : '';
     const rulesNote = session ? projectRules(chatWorkspacePaths(this.store, run.sessionId, session.ownerId || OWNER_ID), disabledRules(this.store, run.sessionId)) : '';
     // Everything this persona can reach (found or not): notes about skills and teammates name what find_tools can surface.
-    const cacheFriendly = this.cacheFriendly(model);
-    const compactCoding = this.isCompactCoding(agent, session?.mode, run, model, settings);
     const offeredTools = this.tools(agent, session?.mode, run.cursor.stage, run.cursor.toolSubset, Boolean(run.cursor.helperId), run, true, cacheFriendly, compactCoding);
     const toolNames = offeredTools.map((tool) => tool.name);
     const menuTools = ((!cacheFriendly && run.cursor.noTools) || this.toolSupportOf(model) === false)
@@ -2440,7 +2449,7 @@ export class Engine {
     const routerNote = run.cursor.routerHint ? `\n\nRouter suggestion: ${run.cursor.routerHint}` : '';
     const searchEnabled = toolNames.includes('web_search');
     const searchFirstNote = searchEnabled
-      ? '\n\nWeb lookup rule: call web_search (SearXNG) first to discover real URLs and facts; never invent URLs. When opening a website, store/shopping page (AliExpress, Amazon, eBay, etc.), product listing, live prices, JS-heavy page, or whenever the user asks to browse/surf/open a site, prefer browse (live browser) instead of web_fetch. Reserve web_fetch for lightweight static articles, manuals, or docs. If web_fetch returns nav chrome, missing prices, empty text, or a block/403, switch immediately to browse — do not keep calling web_fetch.'
+      ? '\n\nWeb lookup rule: call web_search (SearXNG) first to discover real URLs and facts; never invent URLs. When opening a website, store/shopping page (AliExpress, Amazon, eBay, etc.), product listing, live prices, JS-heavy page, or whenever the user asks to browse/surf/open a site, prefer browse (live browser) instead of web_fetch. Reserve web_fetch for lightweight static articles, manuals, or docs. For raw JSON/REST API endpoints, prefer web_fetch or shell (curl ... | head -c 2000) instead of browse. If web_fetch returns nav chrome, missing prices, empty text, or a block/403, switch immediately to browse — do not keep calling web_fetch.'
       : '';
     const sharedRepoNote = compactCoding && chatWorkspaces.trim() ? '' : sharedRepoBrief(this.store);
     const citeHint = compactCoding && !hasKb

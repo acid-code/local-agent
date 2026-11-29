@@ -365,7 +365,7 @@ export const CODING_TOOLS: Tool[] = [
       path: { type: 'string', description: 'Optional project label or subdirectory.' },
       include: { type: 'string', description: 'Optional glob filter, e.g. "*.ts" or "src/**/*.kt".' },
       ignoreCase: { type: 'boolean', description: 'Case-insensitive search (default true).' },
-      context: { type: 'number', description: 'Context lines around each match (0-2).' },
+      context: { type: 'number', description: 'Context lines around each match (0-10, default 0).' },
       filesOnly: { type: 'boolean', description: 'Return only matching file paths.' },
       maxResults: { type: 'number', description: 'Max match entries to return (1-80, default 40).' },
     }, ['pattern']),
@@ -375,7 +375,7 @@ export const CODING_TOOLS: Tool[] = [
       const root = allowedRoot(ctx, String(args.path || '.'));
       if (!root) throw new Error('That folder is not in this workshop.');
       const limit = Math.max(1, Math.min(80, Math.floor(Number(args.maxResults) || 40)));
-      const context = Math.max(0, Math.min(2, Math.floor(Number(args.context) || 0)));
+      const context = Math.max(0, Math.min(10, Math.floor(Number(args.context) || 0)));
       return runGrep(root.full, String(args.pattern), {
         include: args.include ? String(args.include) : undefined,
         ignoreCase: args.ignoreCase !== false,

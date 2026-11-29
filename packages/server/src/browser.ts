@@ -65,6 +65,7 @@ export interface BrowserStatus {
   activePersona: string | null;
   activeRunId: string | null;
   activeTabOpen?: boolean;
+  interactiveOpen?: boolean;
   lastUrl?: string | null;
   lastTitle?: string | null;
 }
@@ -444,6 +445,8 @@ export class ManagedBrowser {
   private lastRunId: string | null = null;
   private lastUrl: string | null = null;
   private lastTitle: string | null = null;
+  private takenOverActive = false;
+  private takeOverWaiters: Array<() => void> = [];
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private readonly driver: CdpDriver;
 
@@ -579,6 +582,9 @@ export class ManagedBrowser {
 
     const profileDir = personaProfileDir(this.dataDir, input.personaSlug);
     return this.enqueueTab(input.signal, async () => {
+      while (this.takenOverActive) {
+        await this.waitForTakeOverEnd(input.signal);
+      }
       await this.ensure();
       this.lastUsed = Date.now();
       this.activeTabs += 1;
@@ -667,6 +673,155 @@ export class ManagedBrowser {
     });
   }
 
+  private waitForTakeOverEnd(signal?: AbortSignal): Promise<void> {
+    if (!this.takenOverActive) return Promise.resolve();
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Browser action aborted.'));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const done = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        this.takeOverWaiters = this.takeOverWaiters.filter((w) => w !== done);
+        reject(signal?.reason instanceof Error ? signal.reason : new Error('Browser action aborted.'));
+      };
+      this.takeOverWaiters.push(done);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  /** Open an interactive Chromium window on DISPLAY=:99 for noVNC Take over using the persona's profile. */
+  async startInteractive(opts: { personaSlug?: string | null; url?: string | null } = {}): Promise<{ started: boolean; reason?: string; url?: string; profile?: string }> {
+    this.takenOverActive = true;
+    const rawSlug = this.activePersona || this.lastPersona || opts.personaSlug || 'default';
+    const slug = rawSlug.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
+    const rawUrl = opts.url && /^https?:\/\//i.test(opts.url)
+      ? opts.url
+      : (this.lastUrl && /^https?:\/\//i.test(this.lastUrl) ? this.lastUrl : 'about:blank');
+
+    if (!realBrowserEnabled() || !this.docker.available()) {
+      return { started: false, reason: 'unavailable', url: rawUrl, profile: slug };
+    }
+
+    await this.ensure();
+    this.lastUsed = Date.now();
+    personaProfileDir(this.dataDir, slug);
+    this.lastPersona = slug;
+    if (rawUrl !== 'about:blank') this.lastUrl = rawUrl;
+
+    if (typeof this.docker.exec !== 'function') {
+      return { started: true, url: rawUrl, profile: slug };
+    }
+
+    const payload = Buffer.from(JSON.stringify({ profile: `/profiles/${slug}`, url: rawUrl })).toString('base64');
+    const launchScript = `
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { chromium } = require('playwright');
+(async () => {
+  const cfg = JSON.parse(Buffer.from(process.env.LA_INTERACTIVE_REQ, 'base64').toString('utf8'));
+  for (let i = 0; i < 30 && !fs.existsSync('/tmp/.X11-unix/X99'); i++) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const pidFile = '/profiles/.interactive-browser.pid';
+  try {
+    const existing = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    if (existing > 0) {
+      process.kill(existing, 0);
+      process.exit(0);
+    }
+  } catch {}
+  try {
+    const lockPath = path.join(cfg.profile, 'SingletonLock');
+    const target = fs.readlinkSync(lockPath);
+    const sep = target.lastIndexOf('-');
+    const lockHost = sep > 0 ? target.slice(0, sep) : '';
+    const lockPid = sep > 0 ? Number(target.slice(sep + 1)) : 0;
+    let alive = false;
+    if (lockHost === os.hostname() && lockPid > 0) {
+      try { process.kill(lockPid, 0); alive = true; } catch {}
+    }
+    if (!alive) {
+      for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+        try { fs.unlinkSync(path.join(cfg.profile, name)); } catch {}
+      }
+    }
+  } catch {}
+  const execPath = chromium.executablePath();
+  const child = spawn(execPath, [
+    '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+    '--no-first-run', '--no-default-browser-check',
+    '--disable-crash-reporter', '--disable-breakpad',
+    '--window-position=0,0', '--window-size=1280,800',
+    '--user-data-dir=' + cfg.profile,
+    cfg.url || 'about:blank',
+  ], {
+    env: { ...process.env, DISPLAY: process.env.DISPLAY || ':99' },
+    detached: true,
+    stdio: 'ignore',
+  });
+  fs.writeFileSync(pidFile, String(child.pid), 'utf8');
+  child.unref();
+  await new Promise((r) => setTimeout(r, 300));
+  process.kill(child.pid, 0);
+  process.exit(0);
+})().catch((e) => { process.stderr.write(String(e && e.message || e)); process.exit(1); });
+`.trim();
+
+    const res = await this.docker.exec(
+      BROWSER_NAME,
+      ['env', `LA_INTERACTIVE_REQ=${payload}`, 'DISPLAY=:99', 'node', '-e', launchScript],
+      '/profiles',
+      15_000,
+    );
+    return {
+      started: res.code === 0,
+      reason: res.code === 0 ? undefined : (res.output.trim() || `launch-exit-${res.code}`),
+      url: rawUrl,
+      profile: slug,
+    };
+  }
+
+  /** Close the interactive Chromium window cleanly (flushing session cookies) and unblock queued agent browse calls. */
+  async stopInteractive(): Promise<void> {
+    this.takenOverActive = false;
+    for (const resolve of this.takeOverWaiters.splice(0)) resolve();
+
+    if (this.docker.available() && typeof this.docker.exec === 'function') {
+      const state = await this.docker.containerState(BROWSER_NAME).catch(() => null);
+      if (state?.state === 'running') {
+        const stopScript = `
+const fs = require('node:fs');
+(async () => {
+  const pidFile = '/profiles/.interactive-browser.pid';
+  let pid = 0;
+  try { pid = Number(fs.readFileSync(pidFile, 'utf8').trim()); } catch {}
+  if (pid > 0) {
+    try { process.kill(-pid, 'SIGTERM'); } catch {
+      try { process.kill(pid, 'SIGTERM'); } catch {}
+    }
+    for (let i = 0; i < 30; i++) {
+      let alive = false;
+      try { process.kill(pid, 0); alive = true; } catch {}
+      if (!alive) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    try { process.kill(pid, 'SIGKILL'); } catch {}
+  }
+  try { fs.unlinkSync(pidFile); } catch {}
+  process.exit(0);
+})();
+`.trim();
+        await this.docker.exec(BROWSER_NAME, ['node', '-e', stopScript], '/profiles', 10_000).catch(() => undefined);
+      }
+    }
+    this.lastUsed = Date.now();
+  }
+
   async recycle(): Promise<void> {
     this.configChecked = false;
     await this.docker.stop(BROWSER_NAME).catch(() => undefined);
@@ -682,12 +837,14 @@ export class ManagedBrowser {
   private watchIdle() {
     if (this.idleTimer) return;
     this.idleTimer = setInterval(() => {
-      if (this.activeTabs === 0 && Date.now() - this.lastUsed > IDLE_MS()) void this.stop();
+      if (this.activeTabs === 0 && !this.takenOverActive && Date.now() - this.lastUsed > IDLE_MS()) void this.stop();
     }, 60_000);
     this.idleTimer.unref?.();
   }
 
   async stop() {
+    this.takenOverActive = false;
+    for (const resolve of this.takeOverWaiters.splice(0)) resolve();
     this.configChecked = false;
     if (this.idleTimer) { clearInterval(this.idleTimer); this.idleTimer = null; }
     await this.docker.stop(BROWSER_NAME).catch(() => undefined);
@@ -700,7 +857,7 @@ export class ManagedBrowser {
   async status(): Promise<BrowserStatus> {
     const runStillActive = Boolean(this.lastRunId && this.opts?.isRunActive?.(this.lastRunId));
     const inFlight = this.activeTabs > 0;
-    const isRunning = inFlight || runStillActive;
+    const isRunning = inFlight || runStillActive || this.takenOverActive;
     const base = {
       enabled: realBrowserEnabled(),
       image: IMAGE(),
@@ -709,6 +866,7 @@ export class ManagedBrowser {
       activePersona: isRunning ? (this.activePersona || this.lastPersona) : null,
       activeRunId: isRunning ? (this.activeRunId || this.lastRunId) : null,
       activeTabOpen: inFlight,
+      interactiveOpen: this.takenOverActive,
       lastUrl: this.lastUrl,
       lastTitle: this.lastTitle,
     };

@@ -60,6 +60,7 @@ describe('live computer panel and proxy auth', () => {
       expect(viewerRes.headers['x-frame-options']).toBe('SAMEORIGIN');
       expect(viewerRes.body).not.toMatch(/crossorigin=/i);
       expect(viewerRes.body).toMatch(/scaleViewport\s*=\s*true/);
+      expect(viewerRes.body).toMatch(/novnc_set_view_only/);
 
       // Last screen: 404 before any screen, 200 within 1h, and expired -> 404 when > 1h old.
       expect((await built.app.inject({ method: 'GET', url: '/api/computer/last-screen', headers: { cookie: ownerHeader } })).statusCode).toBe(404);
@@ -188,5 +189,51 @@ describe('live computer panel and proxy auth', () => {
     expect(control.shellTail()).toHaveLength(2);
     expect(control.shellTail('r1')).toHaveLength(1);
     expect(control.shellTail('r1')[0]!.command).toBe('npm test');
+  });
+
+  it('launches interactive Chromium on startInteractive and queues agent browse until stopInteractive', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-comp-takeover-'));
+    dirs.push(dir);
+    const execCalls: string[][] = [];
+    const tabCalls: string[] = [];
+    const fakeDocker = {
+      available: () => true,
+      containerState: async () => ({ id: 'c1', state: 'running', status: 'Up' }),
+      hasImage: async () => true,
+      start: async () => undefined,
+      startDetached: async () => undefined,
+      stop: async () => undefined,
+      stats: async () => ({ memoryBytes: 200_000_000 }),
+      exec: async (_name: string, cmd: string[]) => {
+        execCalls.push(cmd);
+        return { output: '', code: 0 };
+      },
+    } as unknown as DockerCtl;
+
+    const browser = new ManagedBrowser(fakeDocker, dir, () => null, (p) => p, {
+      async runTab({ url }) {
+        tabCalls.push(url);
+        return { title: 'Done', href: url, text: 'ok', elements: [], log: [], png: null };
+      },
+    });
+
+    const started = await browser.startInteractive({ personaSlug: 'Assistant', url: 'https://example.com/login' });
+    expect(started).toMatchObject({ started: true, profile: 'assistant', url: 'https://example.com/login' });
+    expect(execCalls.some((cmd) => cmd.some((arg) => arg.includes('LA_INTERACTIVE_REQ=')))).toBe(true);
+    expect((await browser.status())).toMatchObject({ state: 'running', interactiveOpen: true });
+
+    let finished = false;
+    const queuedBrowse = browser.browse({ personaSlug: 'assistant', url: 'https://example.com/after', screenshot: false }).then(() => {
+      finished = true;
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(finished).toBe(false);
+    expect(tabCalls).toHaveLength(0);
+
+    await browser.stopInteractive();
+    await queuedBrowse;
+    expect(finished).toBe(true);
+    expect(tabCalls).toEqual(['https://example.com/after']);
+    expect((await browser.status()).interactiveOpen).toBe(false);
   });
 });

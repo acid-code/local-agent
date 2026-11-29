@@ -9,6 +9,7 @@ import { runPostEditDiagnostics } from '../src/diagnostics.js';
 import { FENCED_EDIT_HINT, extractFencedEdits } from '../src/fenced-edits.js';
 import type { CompletionRequest, ModelProvider } from '../src/providers.js';
 import { COMPACT_CODING_TOOLS } from '../src/toolsearch.js';
+import { saveSkill, skillCatalog } from '../src/skills.js';
 import { toolsFor, type ToolContext } from '../src/tools.js';
 
 const dirs: string[] = [];
@@ -252,7 +253,7 @@ describe('OpenCode automatic post-edit diagnostics', () => {
 describe('Pi/Cline compact coding prompt mode', () => {
   it('keeps COMPACT_CODING_TOOLS lean and cuts local coding prompt/menu bloat unless turned off', async () => {
     expect(COMPACT_CODING_TOOLS.length).toBeLessThanOrEqual(22);
-    expect(COMPACT_CODING_TOOLS).toEqual(expect.arrayContaining(['share_file', 'web_search', 'web_fetch', 'browse', 'repo_memory', 'repo_search']));
+    expect(COMPACT_CODING_TOOLS).toEqual(expect.arrayContaining(['share_file', 'web_search', 'web_fetch', 'browse', 'repo_memory', 'repo_search', 'load_skill']));
 
     const built = await setupCoder();
     try {
@@ -265,7 +266,8 @@ describe('Pi/Cline compact coding prompt mode', () => {
       });
       expect(runCompact.status).toBe('completed');
       const compactReq = built.provider.requests[0]!;
-      expect(compactReq.toolNames).toEqual(expect.arrayContaining(['read_file', 'write_file', 'apply_patch', 'shell', 'git', 'web_search', 'web_fetch', 'browse', 'find_tools']));
+      expect(compactReq.toolNames).toEqual(expect.arrayContaining(['read_file', 'write_file', 'apply_patch', 'shell', 'git', 'web_search', 'web_fetch', 'browse', 'load_skill', 'find_tools']));
+      expect(compactReq.system).toContain('For raw JSON/REST API endpoints, prefer web_fetch or shell');
       expect(compactReq.toolNames).not.toContain('make_slides');
       expect(compactReq.toolNames).not.toContain('fetch_image');
       expect(compactReq.toolNames).not.toContain('vercel');
@@ -302,6 +304,36 @@ describe('Pi/Cline compact coding prompt mode', () => {
       expect(fullReq.toolNames).toContain('web_search');
       expect(fullReq.system).toContain('make_slides (real designed .pptx decks');
       expect(fullReq.system.length).toBeGreaterThan(compactReq.system.length);
+    } finally {
+      await built.app.close();
+    }
+  });
+
+  it('filters compact coding skill catalog to engineering skills and surfaces load_skill guidance', async () => {
+    const built = await setupCoder();
+    try {
+      built.store.db.prepare('UPDATE models SET context_window = 65536, practical_budget = 32768 WHERE id = ?').run('model_rehearsal');
+      const dataRoot = path.resolve(built.store.getAgent(built.agent.id)!.workspacePath, '../..');
+      await saveSkill(built.store, dataRoot, '---\nname: Systematic Debugging\ndescription: Fix bugs reliably by reproducing and isolating the root cause first.\n---\nDebug body.', 'systematic-debugging');
+      await saveSkill(built.store, dataRoot, '---\nname: Verification Before Completion\ndescription: Run fresh checks after edits.\n---\nVerify body.', 'verification-before-completion');
+      await saveSkill(built.store, dataRoot, '---\nname: Presentation Design\ndescription: Design visually rich slide decks.\n---\nSlides body.', 'hebrew-slides');
+      await saveSkill(built.store, dataRoot, '---\nname: Deep Shopping Compare\ndescription: Compare prices on AliExpress and Amazon.\n---\nShop body.', 'deep-shopping-compare');
+
+      built.provider.steps = [{ text: 'Ready.' }];
+      await built.engine.startTurn({
+        sessionId: built.session.id,
+        agentId: built.agent.id,
+        content: 'Inspect the repository and prepare changes',
+        wait: true,
+      });
+      const req = built.provider.requests[0]!;
+      expect(req.toolNames).toContain('load_skill');
+      expect(req.system).toContain('- systematic-debugging:');
+      expect(req.system).toContain('- verification-before-completion:');
+      expect(req.system).toContain('Call load_skill(');
+      expect(req.system).not.toContain('- hebrew-slides:');
+      expect(req.system).not.toContain('- deep-shopping-compare:');
+      expect(skillCatalog(built.store, built.agent.id, 'Inspect the repository')).toContain('- hebrew-slides:');
     } finally {
       await built.app.close();
     }

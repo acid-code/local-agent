@@ -46,6 +46,7 @@ interface ComputerState {
     activePersona: string | null;
     activeRunId: string | null;
     activeTabOpen?: boolean;
+    interactiveOpen?: boolean;
     lastUrl?: string | null;
     lastTitle?: string | null;
   } | null;
@@ -93,6 +94,8 @@ export function Computer() {
   const [runFilter, setRunFilter] = useState<string>('');
   const [frameTick, setFrameTick] = useState(0);
   const [vncConnected, setVncConnected] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const mounted = useRef(true);
 
   const load = useCallback(() => {
@@ -170,21 +173,50 @@ export function Computer() {
   const takenOver = Boolean(state?.takenOver);
   const driving = state?.browser?.activePersona;
   const containerRunning = state?.browser?.state === 'running' || state?.browser?.state === 'idle';
-  const showVnc = Boolean(containerRunning && (takenOver || state?.browser?.activeTabOpen));
+  const showVnc = Boolean(containerRunning && (takenOver || state?.browser?.activeTabOpen || state?.browser?.interactiveOpen));
   const showLastScreen = Boolean(state?.lastScreen?.available);
 
   useEffect(() => {
     if (!showVnc) setVncConnected(false);
   }, [showVnc]);
 
+  useEffect(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win || !showVnc) return;
+    try {
+      win.postMessage({ type: 'novnc_set_view_only', viewOnly: !takenOver }, window.location.origin);
+      if (takenOver) iframeRef.current?.focus();
+    } catch { /* ignore cross-lifecycle post */ }
+  }, [takenOver, vncConnected, showVnc]);
+
   const takeOver = async () => {
-    await post('/api/computer/takeover', {});
-    load();
+    setBusy(true);
+    try {
+      const res = await post<{ interactive?: { started?: boolean; reason?: string } }>('/api/computer/takeover', {});
+      if (res?.interactive && !res.interactive.started && res.interactive.reason && res.interactive.reason !== 'unavailable') {
+        setError(res.interactive.reason);
+      } else {
+        setError(null);
+      }
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const giveBack = async () => {
-    await post('/api/computer/giveback', {});
-    load();
+    setBusy(true);
+    try {
+      await post('/api/computer/giveback', {});
+      setError(null);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const wsProto = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -210,11 +242,11 @@ export function Computer() {
         </div>
         <div className="row" style={{ gap: 8 }}>
           {!takenOver ? (
-            <button type="button" className="btn primary" onClick={() => void takeOver()}>
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void takeOver()}>
               <Hand size={15} aria-hidden /> {t('Take over')}
             </button>
           ) : (
-            <button type="button" className="btn primary" onClick={() => void giveBack()}>
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void giveBack()}>
               <Play size={15} aria-hidden /> {t('Give back')}
             </button>
           )}
@@ -235,9 +267,9 @@ export function Computer() {
             </p>
           </div>
           {!takenOver ? (
-            <button type="button" className="btn primary" onClick={() => void takeOver()}>{t('Take over')}</button>
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void takeOver()}>{t('Take over')}</button>
           ) : (
-            <button type="button" className="btn primary" onClick={() => void giveBack()}>{t('Give back')}</button>
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void giveBack()}>{t('Give back')}</button>
           )}
         </div>
       )}
@@ -270,8 +302,9 @@ export function Computer() {
           )}
           {showVnc && (
             <iframe
+              ref={iframeRef}
               title={t('Live computer')}
-              src={`/api/computer/novnc/viewer.html?path=${encodeURIComponent('api/computer/vnc')}&view_only=${takenOver ? '0' : '1'}`}
+              src={`/api/computer/novnc/viewer.html?path=${encodeURIComponent('api/computer/vnc')}&view_only=1`}
               className={`computer-iframe${showLastScreen && !vncConnected ? ' connecting' : ''}`}
               style={{ pointerEvents: takenOver ? 'auto' : 'none', opacity: vncConnected || !showLastScreen ? 1 : 0 }}
             />

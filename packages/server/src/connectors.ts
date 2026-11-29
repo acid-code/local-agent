@@ -833,8 +833,12 @@ export function browseTool(): Tool {
           ? '\n[Note: a password field is on this page. Owner took over to sign in and returned control.]'
           : '';
         const controls = result.elements.length ? `\n\nInteractive elements:\n${result.elements.slice(0, 30).map((e) => `- ${e}`).join('\n')}` : '';
+        const trimmedBody = (result.text || '').trim();
+        const bodyText = /^[\[{]/.test(trimmedBody) && trimmedBody.length > 3_200
+          ? `${trimmedBody.slice(0, 3_200)}\n…[JSON truncated from ${trimmedBody.length} chars — use shell curl + jq/python to inspect specific fields]`
+          : (result.text || '(empty page)');
         return redactVaultValues(
-          `Title: ${result.title || '(untitled)'}\nURL: ${result.href || url} [engine: ${engineTag}${proxyUrl ? ', vpn' : ''}]\n${fileRef}${actionSummary}\n${result.text || '(empty page)'}${controls}${loginHint}`,
+          `Title: ${result.title || '(untitled)'}\nURL: ${result.href || url} [engine: ${engineTag}${proxyUrl ? ', vpn' : ''}]\n${fileRef}${actionSummary}\n${bodyText}${controls}${loginHint}`,
           vaultValues,
         );
       };

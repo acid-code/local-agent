@@ -234,16 +234,33 @@ export async function exportSkill(store: Store, dataDir: string, slug: string): 
   return { slug, skillMd, files };
 }
 
-export function skillCatalog(store: Store, agentId: string, userText: string): string {
+const CODING_SKILL_SLUGS = new Set([
+  'plan-edit-test', 'systematic-debugging', 'test-driven-development', 'verification-before-completion',
+  'frontend-design', 'architecture-review', 'review-diff', 'fix-failing-test', 'commit-hygiene',
+  'read-project-rules', 'repo-onboarding', 'sqlite-schema-migrations', 'nextjs-vercel-ops',
+  'linux-docker-ops', 'security-audit', 'grill-me', 'concise-mode', 'session-handoff', 'mcp-skill-builder',
+]);
+
+export function skillCatalog(store: Store, agentId: string, userText: string, opts?: { compactCoding?: boolean }): string {
   const skills = listSkills(store, agentId).filter((skill) => skill.enabled);
   if (!skills.length) return '';
   const ranked = skills
     .map((skill) => ({ skill, score: skillFit(skill.description, userText) }))
     .sort((a, b) => b.score - a.score);
+  const chosen = opts?.compactCoding
+    ? (() => {
+        const codingOnly = ranked.filter(({ skill, score }) => CODING_SKILL_SLUGS.has(skill.slug) || score >= 0.25);
+        return (codingOnly.length ? codingOnly : ranked).slice(0, 16);
+      })()
+    : ranked.slice(0, 40);
   // Names and one-line descriptions only; a body loads with load_skill when a task fits.
-  const lines = ranked.slice(0, 40).map(({ skill }) => `- ${skill.slug}: ${skill.description.length > 200 ? `${skill.description.slice(0, 197)}…` : skill.description}`);
-  const best = ranked[0];
-  const hint = best && best.score >= 0.5 ? `\nThe skill ${best.skill.slug} fits this message. Call load_skill before you answer.` : '';
+  const lines = chosen.map(({ skill }) => `- ${skill.slug}: ${skill.description.length > 200 ? `${skill.description.slice(0, 197)}…` : skill.description}`);
+  const best = chosen[0];
+  const hint = best && best.score >= 0.5
+    ? `\nThe skill ${best.skill.slug} fits this message. Call load_skill before you answer.`
+    : opts?.compactCoding
+      ? '\nCall load_skill("<slug>") when debugging, adding tests, or before claiming a fix is done (e.g. systematic-debugging, verification-before-completion).'
+      : '';
   return `\n\nSkills you can load with load_skill when one fits:\n${lines.join('\n')}${hint}`;
 }
 

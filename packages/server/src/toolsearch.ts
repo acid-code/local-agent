@@ -16,7 +16,7 @@ export const CORE_TOOLS = [
 /** Lean coding-first core toolset for Pi/Cline-style compact coding mode (discoverable tools stay reachable via find_tools). */
 export const COMPACT_CODING_TOOLS = [
   'read_file', 'write_file', 'apply_patch', 'list_dir', 'grep', 'glob', 'shell', 'git',
-  'web_search', 'web_fetch', 'browse', 'repo_memory', 'repo_search',
+  'web_search', 'web_fetch', 'browse', 'repo_memory', 'repo_search', 'load_skill',
   'plan', 'enter_plan_mode', 'exit_plan_mode', 'read_output', 'set_focus', 'spawn_agent', 'helpers', 'share_file',
 ];
 

@@ -113,9 +113,9 @@ const toolSchemas: Record<string, z.ZodTypeAny> = {
     path: z.string().optional().describe('Optional folder or project label to search under.'),
     include: z.string().optional().describe('Optional file glob filter, e.g. "*.ts" or "*.kt".'),
     ignoreCase: z.boolean().optional().describe('Case-insensitive matching (default true).'),
-    context: z.coerce.number().int().min(0).max(2).optional().describe('Lines of surrounding context (0-2).'),
+    context: z.coerce.number().int().optional().transform((v) => (v === undefined ? undefined : Math.max(0, Math.min(10, v)))).describe('Lines of surrounding context (0-10).'),
     filesOnly: z.boolean().optional().describe('Return only matching file paths.'),
-    maxResults: z.coerce.number().int().min(1).max(80).optional().describe('Maximum match entries to return (default 40, max 80).'),
+    maxResults: z.coerce.number().int().optional().transform((v) => (v === undefined ? undefined : Math.max(1, Math.min(80, v)))).describe('Maximum match entries to return (default 40, max 80).'),
   }),
   set_focus: z.object({
     focus: z.string().min(1).describe('Short 3-8 word phrase describing what you are doing right now.'),

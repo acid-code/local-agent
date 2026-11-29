@@ -77,4 +77,16 @@ describe('persona contracts', () => {
     expect(contractForAgent('Planner')?.slug).toBe('planner');
     await app.close();
   });
+
+  it('clamps grep context and maxResults instead of failing contract validation', async () => {
+    const schema = toolArgumentsSchema('grep');
+    const clamped = await checkOrRepair(schema, { pattern: 'handleSubmit', path: 'src/App.tsx', context: 5, maxResults: 999 }, async () => ({}));
+    expect(clamped.ok).toBe(true);
+    if (clamped.ok) {
+      expect(clamped.repaired).toBe(false);
+      expect(clamped.value).toMatchObject({ pattern: 'handleSubmit', path: 'src/App.tsx', context: 5, maxResults: 80 });
+    }
+    const overMax = await checkOrRepair(schema, { pattern: 'nav', context: 25 }, async () => ({}));
+    expect(overMax.ok && overMax.value).toMatchObject({ pattern: 'nav', context: 10 });
+  });
 });

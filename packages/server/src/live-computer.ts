@@ -96,7 +96,12 @@ const VIEWER_HTML = `<!DOCTYPE html>
         rfb.qualityLevel = 7;
         rfb.compressionLevel = 2;
         rfb.background = 'transparent';
-        rfb.addEventListener('connect', () => notify('connected'));
+        rfb.addEventListener('connect', () => {
+          notify('connected');
+          if (!rfb.viewOnly) {
+            try { rfb.focus(); } catch {}
+          }
+        });
         rfb.addEventListener('disconnect', () => {
           notify('disconnected');
           if (!closed && !retryTimer) {
@@ -110,6 +115,17 @@ const VIEWER_HTML = `<!DOCTYPE html>
         }
       }
     }
+
+    window.addEventListener('message', (event) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (data && data.type === 'novnc_set_view_only' && rfb) {
+        rfb.viewOnly = Boolean(data.viewOnly);
+        if (!rfb.viewOnly) {
+          try { rfb.focus(); } catch {}
+        }
+      }
+    });
 
     window.addEventListener('beforeunload', () => {
       closed = true;
@@ -496,11 +512,20 @@ export function registerLiveComputer(app: FastifyInstance, deps: {
 
   app.post('/api/computer/takeover', async (req, reply) => {
     if (accountOf(req).role !== 'owner') return reply.code(403).send({ error: 'Only the owner can take over.' });
-    return deps.control.takeOver();
+    const state = deps.control.takeOver();
+    const meta = deps.control.lastScreenMeta();
+    const interactive = deps.browser
+      ? await deps.browser.startInteractive({
+          personaSlug: state.pausedForLogin?.personaName ?? meta?.persona ?? undefined,
+          url: state.pausedForLogin?.url ?? meta?.url ?? undefined,
+        }).catch((err) => ({ started: false, reason: err instanceof Error ? err.message : String(err) }))
+      : { started: false, reason: 'unavailable' };
+    return { ...state, interactive };
   });
 
   app.post('/api/computer/giveback', async (req, reply) => {
     if (accountOf(req).role !== 'owner') return reply.code(403).send({ error: 'Only the owner can give back control.' });
+    await deps.browser?.stopInteractive().catch(() => undefined);
     return deps.control.giveBack();
   });
 
