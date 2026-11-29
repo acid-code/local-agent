@@ -283,6 +283,22 @@ class LocalAgentClient(context: Context) {
         requestJson("POST", "/api/edits/$editId/revert", JSONObject())
     }
 
+    suspend fun revertEditFile(editId: String, path: String) {
+        requestJson("POST", "/api/edits/$editId/revert-file", JSONObject().apply { put("path", path) })
+    }
+
+    suspend fun keepEdit(editId: String, path: String? = null) {
+        requestJson(
+            "POST",
+            "/api/edits/$editId/keep",
+            JSONObject().apply { if (!path.isNullOrBlank()) put("path", path) },
+        )
+    }
+
+    suspend fun rollbackRun(runId: String) {
+        requestJson("POST", "/api/runs/$runId/rollback", JSONObject())
+    }
+
     suspend fun compactSession(sessionId: String): Pair<Int, ContextBreakdown?> {
         val json = requestJson("POST", "/api/sessions/$sessionId/compact", JSONObject())
         return json.optInt("compactedMessages", 0) to parseBreakdown(json.optJSONObject("breakdown"))
@@ -504,20 +520,14 @@ class LocalAgentClient(context: Context) {
         )
     }
 
+    fun parsePrefill(obj: JSONObject?): PrefillSnapshot? = AgentJson.prefill(obj)
+
     private fun parseSessionDetail(json: JSONObject): SessionDetail {
         val session = parseSession(json.getJSONObject("session"))
         val arr = json.optJSONArray("messages") ?: JSONArray()
         val messages = List(arr.length()) { i -> parseMessage(arr.getJSONObject(i)) }
         val editsArr = json.optJSONArray("edits") ?: JSONArray()
-        val edits = List(editsArr.length()) { i ->
-            val e = editsArr.getJSONObject(i)
-            EditDiff(
-                id = e.optString("id", ""),
-                label = e.optString("label", "edit"),
-                diff = e.optString("diff", ""),
-                revertedAt = e.optString("revertedAt", "").takeIf { it.isNotBlank() && it != "null" },
-            )
-        }
+        val edits = List(editsArr.length()) { i -> AgentJson.editDiff(editsArr.getJSONObject(i)) }
         val activeRun = json.optJSONObject("activeRun")
         val liveObj = json.optJSONObject("live")
         val live = liveObj?.let {
@@ -530,6 +540,7 @@ class LocalAgentClient(context: Context) {
                 focus = it.optString("focus", "").takeIf { s -> s != "null" }.orEmpty(),
                 phase = it.optString("phase", "").takeIf { s -> s != "null" }.orEmpty(),
                 startedAt = it.optString("startedAt", "").takeIf { s -> s.isNotBlank() && s != "null" },
+                prefill = AgentJson.prefill(it.optJSONObject("prefill")),
             )
         }
         return SessionDetail(

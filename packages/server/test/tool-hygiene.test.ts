@@ -98,7 +98,7 @@ describe('tool hygiene fixes', () => {
     await built.app.close();
   });
 
-  it('find_tools discovers web_search, browse, and web_fetch in compact Code mode', async () => {
+  it('offers web tools directly and discovers other tools via find_tools in compact Code mode', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-hygiene-codemenu-'));
     dirs.push(dir);
     const provider = new ScriptedMenuProvider();
@@ -118,17 +118,18 @@ describe('tool hygiene fixes', () => {
       const ses = built.store.createSession({ agentId: agentRes.agent.id, ownerId: agentRes.agent.ownerId });
       built.store.updateSession(ses.id, { mode: 'code' });
       provider.steps = [
-        { toolCalls: [{ id: 'fw', name: 'find_tools', arguments: JSON.stringify({ query: 'web_search browse web_fetch' }) }] },
+        { toolCalls: [{ id: 'fw', name: 'find_tools', arguments: JSON.stringify({ query: 'make_slides fetch_image' }) }] },
         { text: 'done' },
       ];
       const run = await built.engine.startTurn({ sessionId: ses.id, agentId: agentRes.agent.id, content: 'check repo' });
       await waitForRun(built.store, run.id);
-      expect(provider.offeredTools[0]?.map((t) => t.name)).not.toContain('web_search');
+      const offered0 = provider.offeredTools[0]?.map((t) => t.name) ?? [];
+      expect(offered0).toEqual(expect.arrayContaining(['web_search', 'browse', 'web_fetch']));
+      expect(offered0).not.toContain('make_slides');
       const findStep = built.store.listSteps(run.id).find((s) => s.name === 'find_tools');
-      expect(String(findStep?.output ?? '')).toContain('web_search');
-      expect(String(findStep?.output ?? '')).toContain('browse');
-      expect(String(findStep?.output ?? '')).toContain('web_fetch');
-      expect(provider.offeredTools[1]?.map((t) => t.name)).toContain('web_search');
+      expect(String(findStep?.output ?? '')).toContain('make_slides');
+      expect(String(findStep?.output ?? '')).toContain('fetch_image');
+      expect(provider.offeredTools[1]?.map((t) => t.name)).toContain('make_slides');
     } finally {
       delete process.env.LA_COMPACT_CODING;
       await built.app.close();

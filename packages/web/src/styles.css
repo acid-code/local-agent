@@ -2660,6 +2660,11 @@ button.state-card:hover, a.state-card:hover { background: var(--bg-3); }
 .plan-count { color: var(--text); font-variant-numeric: tabular-nums; }
 .plan-focus-inline { display: inline-flex; align-items: center; gap: 6px; font-size: calc(12px * var(--fs)); color: var(--muted); min-width: 0; max-width: 420px; }
 .work-phase-pill { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: calc(11px * var(--fs)); font-weight: 600; background: rgba(var(--brass-rgb), 0.14); color: var(--brass); border: 1px solid rgba(var(--brass-rgb), 0.25); flex: none; }
+.work-prefill-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: calc(11px * var(--fs)); font-weight: 600; background: rgba(var(--moss-rgb, 118, 179, 157), 0.15); color: var(--moss); border: 1px solid rgba(var(--moss-rgb, 118, 179, 157), 0.3); flex: none; white-space: nowrap; }
+.work-prefill-row { margin-top: 4px; padding: 6px 10px; border-radius: calc(9px * var(--round)); background: var(--bg-2); display: flex; flex-direction: column; gap: 5px; }
+.work-prefill-meta { display: flex; align-items: center; justify-content: space-between; font-size: calc(11px * var(--fs)); color: var(--moss); }
+.work-prefill-track { width: 100%; height: 4px; border-radius: 999px; background: var(--bg-3); overflow: hidden; }
+.work-prefill-track > span { display: block; height: 100%; background: var(--moss); transition: width .2s ease; }
 .plan-card { margin-top: 8px; padding: 12px 14px; border-radius: calc(14px * var(--round)); border: 1px solid var(--line-strong); background: var(--bg-2); animation: menu-in-down .16s var(--ease); }
 .plan-card-list { display: flex; flex-direction: column; gap: 11px; }
 .plan-item-row { display: flex; align-items: flex-start; gap: 11px; font-size: calc(14px * var(--fs)); line-height: 1.42; }

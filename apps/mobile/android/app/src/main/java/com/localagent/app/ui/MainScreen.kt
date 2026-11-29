@@ -301,6 +301,7 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
                                 liveThought = if (live) state.streamingThinking.takeIf { it.isNotBlank() } else null,
                                 liveFocus = if (live) state.liveFocus.takeIf { it.isNotBlank() } else null,
                                 livePhase = if (live) state.livePhase.takeIf { it.isNotBlank() } else null,
+                                livePrefill = if (live) state.livePrefill else null,
                                 diffs = if (live || item.group.id == lastWork?.id) state.edits.map { it.diff } else emptyList(),
                                 approvals = if (live) state.approvals else emptyList(),
                                 focusApprovalId = state.focusApprovalId,
@@ -318,6 +319,7 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
                             liveThought = state.streamingThinking.takeIf { it.isNotBlank() },
                             liveFocus = state.liveFocus.takeIf { it.isNotBlank() },
                             livePhase = state.livePhase.takeIf { it.isNotBlank() },
+                            livePrefill = state.livePrefill,
                             approvals = state.approvals,
                             focusApprovalId = state.focusApprovalId,
                             onApprove = { vm.decideApproval(it, "approve") },
@@ -334,9 +336,17 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
                         )
                     }
                 }
-                if (state.coderMode || state.edits.isNotEmpty()) {
-                    items(state.edits, key = { "edit_${it.id}" }) { edit ->
-                        MobileDiffCard(edit = edit, kept = edit.id in state.keptEditIds, onKeep = { vm.keepEdit(edit.id) }, onRevert = { vm.revertEdit(edit.id) })
+                if (state.edits.isNotEmpty()) {
+                    item(key = "bulk_edits") {
+                        MobileBulkDiffCard(
+                            edits = state.edits,
+                            keptEditIds = state.keptEditIds,
+                            onKeepGroup = { ids -> vm.keepEditGroup(ids) },
+                            onKeepFile = { editId, path -> vm.keepEdit(editId, path) },
+                            onRevertEdit = { editId -> vm.revertEdit(editId) },
+                            onRevertFile = { editId, path -> vm.revertEditFile(editId, path) },
+                            onRollbackRun = { runId -> vm.rollbackRun(runId) },
+                        )
                     }
                 }
                 if (state.runStatus == "waiting") {
@@ -371,6 +381,7 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
                             active = state.isStreaming,
                             liveFocus = state.liveFocus,
                             livePhase = state.livePhase,
+                            livePrefill = if (state.isStreaming) state.livePrefill else null,
                             runStartedAt = state.runStartedAt,
                             onToggleItem = vm::togglePlanItem,
                             onUndo = vm::undoPlan,

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -49,6 +51,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.model.ApprovalItem
+import com.localagent.app.model.PrefillSnapshot
+import kotlin.math.roundToInt
 
 /**
  * Live, collapsible Copilot-style work group. The open/closed state is remembered by group id
@@ -62,6 +66,7 @@ fun WorkGroupCard(
     liveThought: String? = null,
     liveFocus: String? = null,
     livePhase: String? = null,
+    livePrefill: PrefillSnapshot? = null,
     diffs: List<String> = emptyList(),
     approvals: List<ApprovalItem> = emptyList(),
     focusApprovalId: String? = null,
@@ -71,6 +76,7 @@ fun WorkGroupCard(
     var open by remember(group.id) { mutableStateOf(live) }
     LaunchedEffect(live) { open = live }
     val chevron by animateFloatAsState(if (open) 90f else 0f, label = "work-chevron")
+    val activePrefill = if (live && livePrefill != null && !livePrefill.done) livePrefill else null
     val baseTitle = remember(group.stepCount, group.durationMs, live) { WorkSteps.headerTitle(group, live) }
     val title = if (live && !liveFocus.isNullOrBlank()) liveFocus else baseTitle
     val stats = remember(diffs) { if (diffs.isEmpty()) null else WorkSteps.diffStats(diffs) }
@@ -133,6 +139,21 @@ fun WorkGroupCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (activePrefill != null) {
+                Surface(
+                    color = AccentMint.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Text(
+                        activePrefill.formatStatus(),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = AccentMint,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
             if (stats != null && (stats.first > 0 || stats.second > 0)) {
                 Text(
                     "+${stats.first}",
@@ -179,6 +200,39 @@ fun WorkGroupCard(
                 }
                 if (!liveThought.isNullOrBlank()) {
                     LiveThoughtRow(liveThought)
+                }
+                if (activePrefill != null) {
+                    val eta = activePrefill.formatEta()
+                    val tps = activePrefill.tokPerSec?.takeIf { it > 0.0 }?.let { "${it.roundToInt()} t/s" }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    ) {
+                        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    listOfNotNull("Prefill ${activePrefill.prefillPct}%", tps).joinToString(" · "),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = AccentMint,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (eta != null) {
+                                    Text(
+                                        "$eta left",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            LinearProgressIndicator(
+                                progress = { (activePrefill.prefillPct / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                                color = AccentMint,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
         }

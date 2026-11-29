@@ -51,4 +51,58 @@ class AgentJsonTest {
         assertEquals("Oct 4", SessionTime.relative("2026-10-04T12:00:00Z", nowMs = late, zone = ZoneOffset.UTC))
         assertEquals("", SessionTime.relative(""))
     }
+
+    @Test
+    fun parsesPrefillSnapshotAndFormatsEta() {
+        val snap = AgentJson.prefill(
+            JSONObject(
+                """{"total":10000,"cached":4000,"processed":7120,"toEval":6000,"evaluated":3120,
+                    "prefillPct":52,"promptPct":71,"cacheHitPct":40,"timeMs":15000,
+                    "prefillTokPerSec":180,"recentTokPerSec":195,"etaSec":30,"done":false}""",
+            ),
+        )!!
+        assertEquals(52, snap.prefillPct)
+        assertEquals(195.0, snap.tokPerSec!!, 0.01)
+        assertEquals("~30s", snap.formatEta())
+        assertEquals("Prefill 52% · ~30s", snap.formatStatus())
+
+        val mins = AgentJson.prefill(JSONObject("""{"prefillPct":80,"etaSec":75,"done":false}"""))!!
+        assertEquals("Prefill 80% · ~1m 15s", mins.formatStatus())
+
+        assertNull(AgentJson.prefill(JSONObject("""{"prefillPct":100,"done":true}""")))
+        assertNull(AgentJson.prefill(null))
+    }
+
+    @Test
+    fun groupsEditsByRunWithAggregatedFileAndLineCounts() {
+        val e1 = AgentJson.editDiff(
+            JSONObject(
+                """{"id":"ed1","runId":"run_1","label":"src/a.ts","diff":"@@ -1,1 +1,2 @@\n+line1\n+line2\n-old1"}""",
+            ),
+        )
+        val e2 = AgentJson.editDiff(
+            JSONObject(
+                """{"id":"ed2","runId":"run_1","label":"src/b.ts, src/c.ts","diff":"@@ -1 +1 @@\n+added\n-del","keptFiles":["src/b.ts"]}""",
+            ),
+        )
+        val e3 = AgentJson.editDiff(
+            JSONObject(
+                """{"id":"ed3","label":"README.md","diff":"+hi","keptAt":"2026-11-29T00:00:00Z"}""",
+            ),
+        )
+        val groups = groupEdits(listOf(e1, e2, e3))
+        assertEquals(2, groups.size)
+        val g1 = groups[0]
+        assertEquals("run_1", g1.key)
+        assertEquals(3, g1.fileCount)
+        assertEquals(3, g1.added)
+        assertEquals(2, g1.removed)
+        assertEquals(false, g1.allKept)
+        assertEquals(true, g1.files.first { it.label == "src/b.ts" }.kept)
+
+        val g2 = groups[1]
+        assertEquals("single:ed3", g2.key)
+        assertEquals(1, g2.fileCount)
+        assertEquals(true, g2.allKept)
+    }
 }

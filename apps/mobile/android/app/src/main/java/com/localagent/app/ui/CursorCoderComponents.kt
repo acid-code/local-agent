@@ -152,7 +152,7 @@ fun MobileDiffCard(
     val lines = remember(edit.diff) { edit.diff.lines() }
     val added = remember(lines) { lines.count { it.startsWith("+") && !it.startsWith("+++") } }
     val removed = remember(lines) { lines.count { it.startsWith("-") && !it.startsWith("---") } }
-    var open by remember(edit.id, kept, edit.revertedAt) { mutableStateOf(edit.revertedAt == null && !kept) }
+    var open by remember(edit.id) { mutableStateOf(false) }
 
     val shape = RoundedCornerShape(14.dp)
     Surface(
@@ -220,6 +220,184 @@ fun MobileDiffCard(
                             modifier = Modifier.height(32.dp),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentRed),
                         ) { Text("Revert") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Run-grouped changed-files summary card on mobile; starts collapsed so multi-file edits never clutter chat. */
+@Composable
+fun MobileBulkDiffCard(
+    edits: List<EditDiff>,
+    keptEditIds: Set<String>,
+    onKeepGroup: (List<String>) -> Unit,
+    onKeepFile: (editId: String, path: String) -> Unit,
+    onRevertEdit: (String) -> Unit,
+    onRevertFile: (editId: String, path: String) -> Unit,
+    onRollbackRun: (String) -> Unit,
+) {
+    val groups = remember(edits, keptEditIds) { groupEdits(edits, keptEditIds) }
+    if (groups.isEmpty()) return
+    var openGroupKey by remember { mutableStateOf<String?>(null) }
+    var openFileKey by remember { mutableStateOf<String?>(null) }
+
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        groups.forEach { group ->
+            val groupOpen = openGroupKey == group.key
+            val shape = RoundedCornerShape(14.dp)
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = shape,
+                modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outline, shape),
+            ) {
+                Column {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
+                            .clickable {
+                                openGroupKey = if (groupOpen) null else group.key
+                                openFileKey = null
+                            }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            if (groupOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (groupOpen) "Collapse changed files" else "Expand changed files",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Icon(Icons.Default.Code, null, Modifier.size(15.dp), tint = AccentBlue)
+                        Text(
+                            "${group.fileCount} ${if (group.fileCount == 1) "file" else "files"} changed",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("+${group.added}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = DiffAddText, fontWeight = FontWeight.Bold)
+                        Text("-${group.removed}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = DiffDelText, fontWeight = FontWeight.Bold)
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        when {
+                            group.allReverted -> Text("Reverted", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            group.allKept -> Text("Kept", style = MaterialTheme.typography.labelSmall, color = AccentMint, fontWeight = FontWeight.SemiBold)
+                            else -> {
+                                FilledTonalButton(
+                                    onClick = { onKeepGroup(group.edits.map { it.id }) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(contentColor = AccentMint),
+                                ) { Text("Keep", style = MaterialTheme.typography.labelSmall) }
+                                OutlinedButton(
+                                    onClick = {
+                                        val rId = group.runId
+                                        if (!rId.isNullOrBlank()) onRollbackRun(rId)
+                                        else group.edits.firstOrNull()?.let { onRevertEdit(it.id) }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentRed),
+                                ) { Text("Undo", style = MaterialTheme.typography.labelSmall) }
+                            }
+                        }
+                    }
+                    AnimatedVisibility(groupOpen) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            group.files.forEach { entry ->
+                                val fKey = "${group.key}:${entry.edit.id}:${entry.label}"
+                                val fileOpen = openFileKey == fKey
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(10.dp)),
+                                ) {
+                                    Column {
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .clickable { openFileKey = if (fileOpen) null else fKey }
+                                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                if (fileOpen) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                                                null,
+                                                Modifier.size(15.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Text(
+                                                entry.label,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Text("+${entry.added}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = DiffAddText)
+                                            Text("-${entry.removed}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = DiffDelText)
+                                        }
+                                        if (!entry.kept && !entry.reverted) {
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 6.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                            ) {
+                                                TextButton(
+                                                    onClick = { onKeepFile(entry.edit.id, entry.label) },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                                    modifier = Modifier.height(28.dp),
+                                                ) { Text("Keep", style = MaterialTheme.typography.labelSmall, color = AccentMint) }
+                                                TextButton(
+                                                    onClick = { onRevertFile(entry.edit.id, entry.label) },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                                    modifier = Modifier.height(28.dp),
+                                                ) { Text("Undo", style = MaterialTheme.typography.labelSmall, color = AccentRed) }
+                                            }
+                                        }
+                                        AnimatedVisibility(fileOpen) {
+                                            Column(Modifier.fillMaxWidth().background(Color(0xFF07080A)).padding(vertical = 4.dp)) {
+                                                entry.diffLines.take(100).forEach { line ->
+                                                    val (bg, fg) = when {
+                                                        line.startsWith("@@") -> DiffHunkBg to DiffHunkText
+                                                        line.startsWith("+") && !line.startsWith("+++") -> DiffAddBg to DiffAddText
+                                                        line.startsWith("-") && !line.startsWith("---") -> DiffDelBg to DiffDelText
+                                                        else -> Color.Transparent to MaterialTheme.colorScheme.onSurfaceVariant
+                                                    }
+                                                    Text(
+                                                        line.ifEmpty { " " },
+                                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 14.sp),
+                                                        color = fg,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.fillMaxWidth().background(bg).padding(horizontal = 10.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                                if (entry.diffLines.size > 100) {
+                                                    Text(
+                                                        "… ${entry.diffLines.size - 100} more lines",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = DiffHunkText,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

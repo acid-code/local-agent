@@ -45,6 +45,7 @@ data class AppUiState(
     val liveFocus: String = "",
     val livePhase: String = "",
     val runStartedAt: String? = null,
+    val livePrefill: PrefillSnapshot? = null,
     /** Queue vs RAM wait, from the status event's waitInfo (or its detail text on older servers). */
     val wait: WaitState? = null,
     val streamingText: String = "",
@@ -105,7 +106,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun showSnackbar(message: String) = _ui.update { it.copy(snackbar = message) }
     fun setDraft(text: String) = _ui.update { it.copy(draft = text) }
     fun setCoderMode(on: Boolean) = _ui.update { it.copy(coderMode = on) }
-    fun keepEdit(id: String) = _ui.update { it.copy(keptEditIds = it.keptEditIds + id) }
+    fun keepEdit(id: String, path: String? = null) {
+        if (path.isNullOrBlank()) _ui.update { it.copy(keptEditIds = it.keptEditIds + id) }
+        viewModelScope.launch {
+            runCatching { client.keepEdit(id, path) }
+                .onSuccess { _ui.value.currentSession?.id?.let { openSession(it) } }
+                .onFailure { e -> _ui.update { it.copy(snackbar = e.message ?: "Keep failed") } }
+        }
+    }
+
+    fun keepEditGroup(ids: List<String>) {
+        if (ids.isEmpty()) return
+        _ui.update { it.copy(keptEditIds = it.keptEditIds + ids) }
+        viewModelScope.launch {
+            runCatching { for (id in ids) client.keepEdit(id) }
+                .onSuccess { _ui.value.currentSession?.id?.let { openSession(it) } }
+                .onFailure { e -> _ui.update { it.copy(snackbar = e.message ?: "Keep failed") } }
+        }
+    }
 
     fun revertEdit(id: String) {
         viewModelScope.launch {
@@ -115,6 +133,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     _ui.value.currentSession?.id?.let { openSession(it) }
                 }
                 .onFailure { e -> _ui.update { it.copy(snackbar = e.message ?: "Revert failed") } }
+        }
+    }
+
+    fun revertEditFile(id: String, path: String) {
+        viewModelScope.launch {
+            runCatching { client.revertEditFile(id, path) }
+                .onSuccess {
+                    _ui.update { it.copy(snackbar = "Reverted $path") }
+                    _ui.value.currentSession?.id?.let { openSession(it) }
+                }
+                .onFailure { e -> _ui.update { it.copy(snackbar = e.message ?: "Revert failed") } }
+        }
+    }
+
+    fun rollbackRun(runId: String) {
+        viewModelScope.launch {
+            runCatching { client.rollbackRun(runId) }
+                .onSuccess {
+                    _ui.update { it.copy(snackbar = "Rolled back run changes") }
+                    _ui.value.currentSession?.id?.let { openSession(it) }
+                }
+                .onFailure { e -> _ui.update { it.copy(snackbar = e.message ?: "Rollback failed") } }
         }
     }
 
@@ -322,6 +362,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             liveFocus = detail.live?.focus.orEmpty(),
                             livePhase = detail.live?.phase.orEmpty(),
                             runStartedAt = detail.live?.startedAt,
+                            livePrefill = detail.live?.prefill,
                             wait = detail.live?.takeIf { l -> l.status == "waiting" }?.let { l -> WaitState.of(l.detail, l.waitInfo) },
                             streamingText = detail.live?.text ?: "",
                             streamingThinking = detail.live?.thinking ?: "",
@@ -384,6 +425,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     streamingText = "",
                     streamingThinking = "",
                     statusDetail = "",
+                    livePrefill = null,
                     messages = it.messages + optimistic,
                 )
             }
@@ -422,6 +464,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         val focus = json.optString("focus", "").takeIf { it != "null" }.orEmpty()
                         val phase = json.optString("phase", "").takeIf { it != "null" }.orEmpty()
                         val startedAt = json.optString("startedAt", "").takeIf { it.isNotBlank() && it != "null" }
+                        val snapPrefill = if (json.has("prefill")) client.parsePrefill(json.optJSONObject("prefill")) else null
                         val effectiveStatus = if (status == "running" && detail.contains("Waiting for memory", true)) "waiting" else status
                         val stepsArr = json.optJSONArray("steps")
                         val parsedSteps = if (stepsArr != null) List(stepsArr.length()) { i -> client.parseStep(stepsArr.getJSONObject(i)) } else null
@@ -432,6 +475,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 liveFocus = focus.ifBlank { s.liveFocus },
                                 livePhase = phase.ifBlank { s.livePhase },
                                 runStartedAt = startedAt ?: s.runStartedAt,
+                                livePrefill = if (status in setOf("completed", "failed", "stopped", "interrupted")) null else snapPrefill,
                                 streamingText = json.optString("streaming", "").ifBlank { s.streamingText },
                                 streamingThinking = json.optString("thinking", "").ifBlank { s.streamingThinking },
                                 steps = parsedSteps ?: s.steps,
@@ -444,6 +488,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             _ui.value.currentSession?.id?.let { openSession(it) }
                         }
                     }
+                    "prefill" -> _ui.update { it.copy(livePrefill = client.parsePrefill(json.optJSONObject("prefill"))) }
                     "step" -> {
                         val stepObj = json.optJSONObject("step")
                         if (stepObj != null) {
@@ -456,11 +501,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     "token" -> {
                         val chunk = json.optString("text", "")
-                        if (chunk.isNotEmpty()) _ui.update { it.copy(streamingText = it.streamingText + chunk, runStatus = "running") }
+                        if (chunk.isNotEmpty()) _ui.update { it.copy(streamingText = it.streamingText + chunk, runStatus = "running", livePrefill = null) }
                     }
                     "thinking" -> {
                         val chunk = json.optString("text", "")
-                        if (chunk.isNotEmpty()) _ui.update { it.copy(streamingThinking = it.streamingThinking + chunk) }
+                        if (chunk.isNotEmpty()) _ui.update { it.copy(streamingThinking = it.streamingThinking + chunk, livePrefill = null) }
                     }
                     "message" -> {
                         val msg = json.optJSONObject("message")?.let(client::parseMessage) ?: return@streamRun
@@ -494,6 +539,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 liveFocus = focus ?: it.liveFocus,
                                 livePhase = phase ?: it.livePhase,
                                 runStartedAt = startedAt ?: it.runStartedAt,
+                                livePrefill = if (st != "running") null else it.livePrefill,
                             )
                         }
                         // Re-checking RAM only helps the memory wait, not the large-model queue.
@@ -501,7 +547,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         if (st == "awaiting_approval") refreshApprovals(runId)
                     }
                     "approval" -> refreshApprovals(runId)
-                    "error" -> _ui.update { it.copy(runError = json.optString("message", "The reply failed.")) }
+                    "error" -> _ui.update { it.copy(runError = json.optString("message", "The reply failed."), livePrefill = null) }
                     "done" -> {
                         val runObj = json.optJSONObject("run")
                         val finalStatus = runObj?.optString("status", "completed") ?: "completed"
@@ -513,6 +559,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 liveFocus = "",
                                 livePhase = "",
                                 runStartedAt = null,
+                                livePrefill = null,
                                 runError = if (finalStatus == "failed") runObj?.optString("error", "Failed") else it.runError,
                             )
                         }
@@ -580,9 +627,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             sessionApplyFirstSnapshot = false
             val active = json.optJSONObject("activeRun")
             val activeId = active?.optString("id")?.takeIf { it.isNotBlank() }
+            val snapPrefill = json.optJSONObject("live")?.optJSONObject("prefill")?.let(client::parsePrefill)
             if (activeId != null && (activeId != _ui.value.activeRunId || applySnapshot || eventSource == null)) {
-                _ui.update { it.copy(activeRunId = activeId, runStatus = active.optString("status", "running")) }
+                _ui.update { it.copy(activeRunId = activeId, runStatus = active.optString("status", "running"), livePrefill = snapPrefill ?: it.livePrefill) }
                 attachStream(activeId)
+            } else if (activeId == null) {
+                _ui.update { it.copy(livePrefill = null) }
             }
             if (applySnapshot) {
                 val arr = json.optJSONArray("messages")
@@ -599,6 +649,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val msgObj = json.optJSONObject("message")
         val runId = json.optString("runId").takeIf { it.isNotBlank() }
+        if (type == "prefill" && runId != null && runId == _ui.value.activeRunId) {
+            _ui.update { it.copy(livePrefill = client.parsePrefill(json.optJSONObject("prefill"))) }
+            return
+        }
         when (val action = LiveSync.action(type, runId, json.optString("status").takeIf { it.isNotBlank() }, msgObj != null, _ui.value.activeRunId)) {
             is LiveSync.Action.AdoptRun -> {
                 _ui.update { it.copy(activeRunId = action.runId, runStatus = action.status, runError = null) }

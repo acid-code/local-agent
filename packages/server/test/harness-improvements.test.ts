@@ -251,8 +251,8 @@ describe('OpenCode automatic post-edit diagnostics', () => {
 
 describe('Pi/Cline compact coding prompt mode', () => {
   it('keeps COMPACT_CODING_TOOLS lean and cuts local coding prompt/menu bloat unless turned off', async () => {
-    expect(COMPACT_CODING_TOOLS.length).toBeLessThanOrEqual(16);
-    expect(COMPACT_CODING_TOOLS).toContain('share_file');
+    expect(COMPACT_CODING_TOOLS.length).toBeLessThanOrEqual(20);
+    expect(COMPACT_CODING_TOOLS).toEqual(expect.arrayContaining(['share_file', 'web_search', 'web_fetch', 'browse']));
 
     const built = await setupCoder();
     try {
@@ -265,13 +265,13 @@ describe('Pi/Cline compact coding prompt mode', () => {
       });
       expect(runCompact.status).toBe('completed');
       const compactReq = built.provider.requests[0]!;
-      expect(compactReq.toolNames).toEqual(expect.arrayContaining(['read_file', 'write_file', 'apply_patch', 'shell', 'git', 'find_tools']));
+      expect(compactReq.toolNames).toEqual(expect.arrayContaining(['read_file', 'write_file', 'apply_patch', 'shell', 'git', 'web_search', 'web_fetch', 'browse', 'find_tools']));
       expect(compactReq.toolNames).not.toContain('make_slides');
       expect(compactReq.toolNames).not.toContain('fetch_image');
       expect(compactReq.toolNames).not.toContain('vercel');
       expect(compactReq.system).toContain(FENCED_EDIT_HINT);
+      expect(compactReq.system).toContain('Web lookup rule:');
       expect(compactReq.system).not.toContain('make_slides (real designed .pptx decks');
-      expect(compactReq.system).not.toContain('Web lookup rule:');
 
       // Non-coding tool stays reachable via find_tools
       built.provider.requests = [];

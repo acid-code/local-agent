@@ -518,6 +518,7 @@ fun PlanProgressPill(
     active: Boolean,
     liveFocus: String = "",
     livePhase: String = "",
+    livePrefill: PrefillSnapshot? = null,
     runStartedAt: String? = null,
     onToggleItem: (String, Boolean) -> Unit,
     onUndo: () -> Unit,
@@ -533,6 +534,7 @@ fun PlanProgressPill(
     }
     val doneCount = plan.items.count { it.status == "done" }
     val total = plan.items.size
+    val activePrefill = if (active && livePrefill != null && !livePrefill.done) livePrefill else null
     val elapsed = formatCompactDuration(if (active) (runStartedAt ?: plan.createdAt) else plan.createdAt, if (active) null else plan.updatedAt, nowMs)
     val workedText = if (active) {
         if (elapsed.isNotEmpty()) "Working · $elapsed" else "Working…"
@@ -567,7 +569,21 @@ fun PlanProgressPill(
                 }
             }
             Text("$doneCount/$total steps", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
-            if (active && (livePhase.isNotBlank() || liveFocus.isNotBlank())) {
+            if (activePrefill != null) {
+                Surface(
+                    color = AccentMint.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Text(
+                        activePrefill.formatStatus(),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = AccentMint,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            } else if (active && (livePhase.isNotBlank() || liveFocus.isNotBlank())) {
                 val focusText = listOfNotNull(livePhase.takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() }, liveFocus.takeIf { it.isNotBlank() }).joinToString(" · ")
                 Text(
                     focusText,
@@ -586,6 +602,22 @@ fun PlanProgressPill(
                 modifier = Modifier.fillMaxWidth().padding(top = 6.dp).border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (activePrefill != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                activePrefill.formatStatus(),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = AccentMint,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            LinearProgressIndicator(
+                                progress = { (activePrefill.prefillPct / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                                color = AccentMint,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            )
+                        }
+                    }
                     plan.items.forEach { item ->
                         val isDone = item.status == "done"
                         val isDoing = item.status == "doing"

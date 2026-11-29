@@ -2270,7 +2270,7 @@ export class Engine {
       toolNames.includes('spawn_agent') && !run.cursor.helperId
         ? '\n\nMini-agents: use spawn_agent with role="research" (fast 4B read-only search/facts), role="verify" (fast 4B test/build runner), or role="coder" (main model in an isolated git worktree) and pass structured goal/scope/done_when. Collect results with helpers({action:"wait"}).'
         : '',
-      compactCoding ? '\n\nNative tools first: always call your built-in tools directly (e.g. repo_memory, repo_search, git, read_file, find_tools) instead of writing shell/npx/python scripts to reimplement them.' : (() => {
+      compactCoding ? '\n\nNative tools first: always call your built-in tools directly (e.g. web_search, web_fetch, browse, repo_memory, repo_search, git, read_file, find_tools) instead of writing shell/curl/npx/python scripts to reimplement them.' : (() => {
         const caps: string[] = [];
         const described = new Set<string>();
         const addCap = (names: string[], text: string) => {
@@ -2298,7 +2298,7 @@ export class Engine {
     ].join('');
     const compactManifest = compactCoding ? buildNativeToolManifest(menuTools, { compactCoding: true }) : '';
     const routerNote = run.cursor.routerHint ? `\n\nRouter suggestion: ${run.cursor.routerHint}` : '';
-    const searchEnabled = compactCoding ? (run.cursor.extraTools ?? []).includes('web_search') : toolNames.includes('web_search');
+    const searchEnabled = toolNames.includes('web_search');
     const searchFirstNote = searchEnabled
       ? '\n\nWeb lookup rule: call web_search (SearXNG) first to discover real URLs and facts; never invent URLs. When opening a website, store/shopping page (AliExpress, Amazon, eBay, etc.), product listing, live prices, JS-heavy page, or whenever the user asks to browse/surf/open a site, prefer browse (live browser) instead of web_fetch. Reserve web_fetch for lightweight static articles, manuals, or docs. If web_fetch returns nav chrome, missing prices, empty text, or a block/403, switch immediately to browse — do not keep calling web_fetch.'
       : '';

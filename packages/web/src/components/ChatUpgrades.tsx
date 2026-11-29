@@ -371,7 +371,7 @@ export interface LivePrefillState {
   done: boolean;
 }
 
-function formatPrefillEta(sec: number | null | undefined): string | null {
+export function formatPrefillEta(sec: number | null | undefined): string | null {
   if (sec == null || !Number.isFinite(sec) || sec <= 0) return null;
   const rounded = Math.round(sec);
   if (rounded < 60) return `~${rounded}s`;

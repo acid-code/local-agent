@@ -1,6 +1,6 @@
 import { memo, useEffect, useState, type CSSProperties } from 'react';
 import { AlertCircle, Bot, Brain, CheckCircle2, ChevronRight, Container, FileCode2, FilePen, FileText, Globe, Pause, RotateCcw, Search, Sparkles, SquareTerminal, Users, Wrench, X } from 'lucide-react';
-import { MiniAgentCard, type MiniAgentRow } from './ChatUpgrades';
+import { MiniAgentCard, formatPrefillEta, type LivePrefillState, type MiniAgentRow } from './ChatUpgrades';
 import { Markdown } from './Markdown';
 import { clockDelay } from '../lib/anim-clock';
 import { diffStats, formatDuration, sameGroup, sameRow, type StepIcon, type WorkGroup, type WorkRow, type WorkStep } from '../lib/work-steps';
@@ -85,6 +85,7 @@ export function PlanProgressPill({
   active,
   liveFocus,
   livePhase,
+  livePrefill,
   runStartedAt,
   onToggleItem,
   onUndo,
@@ -94,6 +95,7 @@ export function PlanProgressPill({
   active: boolean;
   liveFocus?: string;
   livePhase?: string;
+  livePrefill?: LivePrefillState | null;
   runStartedAt?: string | null;
   onToggleItem: (itemId: string, nextStatus: 'done' | 'pending') => void | Promise<void>;
   onUndo?: () => void | Promise<void>;
@@ -119,6 +121,8 @@ export function PlanProgressPill({
   const radius = 5.5;
   const circ = 2 * Math.PI * radius;
   const phaseTitle = livePhase ? t(PHASE_LABELS[livePhase] ?? livePhase) : '';
+  const activePrefill = active && livePrefill && !livePrefill.done ? livePrefill : null;
+  const prefillEta = activePrefill ? formatPrefillEta(activePrefill.etaSec) : null;
 
   return (
     <div className={`plan-pill-wrap${open ? ' open' : ''}${active ? ' live' : ''}`}>
@@ -139,7 +143,12 @@ export function PlanProgressPill({
           </svg>
           <span className="plan-count">{t('{0}/{1} steps', [doneCount, total])}</span>
         </button>
-        {active && (liveFocus || phaseTitle) && (
+        {activePrefill && (
+          <span className="work-prefill-pill mono">
+            Prefill {activePrefill.prefillPct}%{prefillEta ? ` · ${prefillEta}` : ''}
+          </span>
+        )}
+        {!activePrefill && active && (liveFocus || phaseTitle) && (
           <span className="plan-focus-inline ellipsis" dir="auto">
             {phaseTitle && <span className="work-phase-pill">{phaseTitle}</span>}
             {liveFocus}
@@ -199,7 +208,7 @@ export function PlanProgressPill({
   );
 }
 
-type GroupProps = { group: WorkGroup; live: boolean; diffs: string[]; helpers?: MiniAgentRow[]; onStopHelper?: (id: string) => Promise<void> | void; defaultOpen?: boolean; liveThought?: string; liveFocus?: string; livePhase?: string };
+type GroupProps = { group: WorkGroup; live: boolean; diffs: string[]; helpers?: MiniAgentRow[]; onStopHelper?: (id: string) => Promise<void> | void; defaultOpen?: boolean; liveThought?: string; liveFocus?: string; livePhase?: string; livePrefill?: LivePrefillState | null };
 const sameDiffs = (a: string[], b: string[]) => a.length === b.length && a.every((d, i) => d === b[i]);
 const sameHelpers = (a: MiniAgentRow[] = [], b: MiniAgentRow[] = []) => a.length === b.length
   && a.every((h, i) => {
@@ -213,14 +222,19 @@ const sameHelpers = (a: MiniAgentRow[] = [], b: MiniAgentRow[] = []) => a.length
 export const WorkGroupView = memo(WorkGroupViewInner, (a: GroupProps, b: GroupProps) =>
   a.live === b.live && a.defaultOpen === b.defaultOpen && a.liveThought === b.liveThought
   && (a.liveFocus ?? '') === (b.liveFocus ?? '') && (a.livePhase ?? '') === (b.livePhase ?? '')
+  && (a.livePrefill?.prefillPct ?? -1) === (b.livePrefill?.prefillPct ?? -1)
+  && (a.livePrefill?.etaSec ?? -1) === (b.livePrefill?.etaSec ?? -1)
+  && (a.livePrefill?.done ?? false) === (b.livePrefill?.done ?? false)
   && sameGroup(a.group, b.group) && sameDiffs(a.diffs, b.diffs) && sameHelpers(a.helpers, b.helpers));
 
-function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, defaultOpen, liveThought, liveFocus, livePhase }: GroupProps) {
+function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, defaultOpen, liveThought, liveFocus, livePhase, livePrefill }: GroupProps) {
   const [open, setOpen] = useState(Boolean(defaultOpen || live));
   const stats = diffs.length ? diffStats(diffs) : null;
   const duration = formatDuration(group.durationMs);
   const n = group.stepCount;
   const phaseTitle = livePhase ? t(PHASE_LABELS[livePhase] ?? livePhase) : '';
+  const activePrefill = live && livePrefill && !livePrefill.done ? livePrefill : null;
+  const prefillEta = activePrefill ? formatPrefillEta(activePrefill.etaSec) : null;
   const title = live
     ? (liveFocus ? liveFocus : t('Working · {0} steps so far', [n]))
     : duration ? t('Completed {0} steps in {1}', [n, duration]) : t('Completed {0} steps', [n]);
@@ -231,6 +245,11 @@ function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, default
         {live && <span className="work-live-dot" aria-hidden />}
         {live && phaseTitle && <span className="work-phase-pill">{phaseTitle}</span>}
         <span className="work-title">{n === 1 && !live ? (duration ? t('Completed 1 step in {0}', [duration]) : t('Completed 1 step')) : title}</span>
+        {activePrefill && (
+          <span className="work-prefill-pill mono">
+            Prefill {activePrefill.prefillPct}%{prefillEta ? ` · ${prefillEta}` : ''}
+          </span>
+        )}
         {stats && (stats.added > 0 || stats.removed > 0) && (
           <span className="work-diffstat mono"><span className="add">+{stats.added}</span> <span className="del">-{stats.removed}</span></span>
         )}
@@ -239,6 +258,15 @@ function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, default
         <ol className="work-rows">
           {group.rows.map((row) => <WorkRowView key={row.id} row={row} live={live} />)}
           {liveThought && <LiveThoughtRow text={liveThought} />}
+          {activePrefill && (
+            <li className="work-prefill-row">
+              <div className="work-prefill-meta mono">
+                <span>Prefill {activePrefill.prefillPct}%{activePrefill.recentTokPerSec || activePrefill.prefillTokPerSec ? ` · ${Math.round(activePrefill.recentTokPerSec ?? activePrefill.prefillTokPerSec ?? 0)} t/s` : ''}</span>
+                {prefillEta && <span>{prefillEta}</span>}
+              </div>
+              <div className="work-prefill-track"><span style={{ width: `${Math.min(100, Math.max(0, activePrefill.prefillPct))}%` }} /></div>
+            </li>
+          )}
         </ol>
       )}
       {open && helpers && helpers.length > 0 && (

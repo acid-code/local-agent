@@ -22,7 +22,7 @@ import { ContextRing } from '../components/ContextRing';
 import { PlanProgressPill, TypingDots, WorkGroupView, type PlanView } from '../components/WorkSteps';
 import { TraceList } from '../components/TraceList';
 import { groupWork, savedSkills } from '../lib/work-steps';
-import { ContextNudgeBanner, DecisionTimeline, BulkDiffCard, LocalRepoPicker, MiniAgentStrip, type LivePrefillState, type MiniAgentRow } from '../components/ChatUpgrades';
+import { ContextNudgeBanner, DecisionTimeline, BulkDiffCard, LocalRepoPicker, MiniAgentStrip, formatPrefillEta, type LivePrefillState, type MiniAgentRow } from '../components/ChatUpgrades';
 import { parseSources, toolSummary, waitStateOf, waitedFor, type ContextBreakdown, type ReasoningEffort } from '@local-agent/shared';
 import { toast, errorText } from '../lib/toast';
 import { copyText } from '../lib/files';
@@ -189,7 +189,11 @@ export function Chat() {
   // The "Working…" dots stay mounted for the whole run. They used to unmount whenever a thought or text streamed
   // and come back between steps, which read as flicker; now only their note changes.
   const showTyping = active && status !== 'paused' && status !== 'awaiting_approval';
-  const typingNote = loadingNote || (thinking && !streaming ? t('Thinking…') : t('Working…'));
+  const livePrefillEta = livePrefill && !livePrefill.done ? formatPrefillEta(livePrefill.etaSec) : null;
+  const typingNote = loadingNote
+    || (livePrefill && !livePrefill.done && !streaming && !thinking
+      ? `Prefill ${livePrefill.prefillPct}%${livePrefillEta ? ` · ${livePrefillEta}` : ''}`
+      : (thinking && !streaming ? t('Thinking…') : t('Working…')));
 
   async function refreshLists() {
     const [sessionRes, agentRes] = await Promise.all([
@@ -1394,7 +1398,7 @@ export function Chat() {
               const runs = new Set(item.runIds);
               const runHelpers = miniAgents.filter((h) => h.parentRunId && runs.has(h.parentRunId));
               const skills = live ? [] : savedSkills(item);
-              const view = <WorkGroupView key={item.id} group={item} live={live} liveThought={live && thoughtInGroup ? thinking : undefined} liveFocus={live ? liveFocus : undefined} livePhase={live ? livePhase : undefined} diffs={edits.filter((edit) => edit.runId && runs.has(edit.runId)).map((edit) => edit.diff)} helpers={runHelpers} onStopHelper={stopMiniAgent} />;
+              const view = <WorkGroupView key={item.id} group={item} live={live} liveThought={live && thoughtInGroup ? thinking : undefined} liveFocus={live ? liveFocus : undefined} livePhase={live ? livePhase : undefined} livePrefill={live ? livePrefill : null} diffs={edits.filter((edit) => edit.runId && runs.has(edit.runId)).map((edit) => edit.diff)} helpers={runHelpers} onStopHelper={stopMiniAgent} />;
               if (!skills.length) return view;
               return <div key={item.id}>{view}{skills.map((skill) => <SkillSavedNotice key={skill.slug} slug={skill.slug} version={skill.version} />)}</div>;
             }
@@ -1519,6 +1523,7 @@ export function Chat() {
               active={active}
               liveFocus={liveFocus}
               livePhase={livePhase}
+              livePrefill={active ? livePrefill : null}
               runStartedAt={runStartedAt}
               onToggleItem={async (itemId, nextStatus) => {
                 await api(`/api/plan-items/${itemId}`, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) });
@@ -1539,7 +1544,7 @@ export function Chat() {
               } : undefined}
             />
           )}
-          {!isPhone && edits.length > 0 && <BulkDiffCard edits={edits} onChanged={() => { if (current) void openSession(current); }} />}
+          {edits.length > 0 && <BulkDiffCard edits={edits} onChanged={() => { if (current) void openSession(current); }} />}
           </div>
           {!nearBottom && (
             <button type="button" className="scroll-bottom-pill" onClick={() => { nearBottomRef.current = true; setNearBottom(true); box.current?.scrollTo({ top: box.current.scrollHeight, behavior: 'smooth' }); }}>

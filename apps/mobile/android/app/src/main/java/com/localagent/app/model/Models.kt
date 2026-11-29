@@ -86,6 +86,38 @@ data class ApprovalItem(
     val toolCallId: String = "",
 )
 
+data class PrefillSnapshot(
+    val total: Int = 0,
+    val cached: Int = 0,
+    val processed: Int = 0,
+    val toEval: Int = 0,
+    val evaluated: Int = 0,
+    val prefillPct: Int = 0,
+    val promptPct: Int = 0,
+    val cacheHitPct: Int = 0,
+    val timeMs: Long = 0L,
+    val tokPerSec: Double? = null,
+    val etaSec: Double? = null,
+    val done: Boolean = false,
+) {
+    fun formatEta(): String? {
+        val sec = etaSec ?: return null
+        if (!sec.isFinite() || sec <= 0.0) return null
+        val rounded = kotlin.math.round(sec).toInt().coerceAtLeast(1)
+        return if (rounded < 60) "~${rounded}s"
+        else {
+            val m = rounded / 60
+            val s = rounded % 60
+            if (s > 0) "~${m}m ${s}s" else "~${m}m"
+        }
+    }
+
+    fun formatStatus(): String {
+        val eta = formatEta()
+        return if (eta != null) "Prefill ${prefillPct}% · $eta" else "Prefill ${prefillPct}%"
+    }
+}
+
 data class LiveStreamSnapshot(
     val text: String = "",
     val thinking: String = "",
@@ -95,6 +127,7 @@ data class LiveStreamSnapshot(
     val focus: String = "",
     val phase: String = "",
     val startedAt: String? = null,
+    val prefill: PrefillSnapshot? = null,
 )
 
 data class PlanItem(
@@ -117,7 +150,85 @@ data class EditDiff(
     val label: String,
     val diff: String,
     val revertedAt: String? = null,
+    val runId: String? = null,
+    val keptAt: String? = null,
+    val keptFiles: List<String> = emptyList(),
+    val revertedFiles: List<String> = emptyList(),
 )
+
+data class EditFileEntry(
+    val edit: EditDiff,
+    val label: String,
+    val diffLines: List<String>,
+    val added: Int,
+    val removed: Int,
+    val kept: Boolean,
+    val reverted: Boolean,
+)
+
+data class EditGroup(
+    val key: String,
+    val runId: String?,
+    val edits: List<EditDiff>,
+    val files: List<EditFileEntry>,
+    val fileCount: Int,
+    val added: Int,
+    val removed: Int,
+    val allKept: Boolean,
+    val allReverted: Boolean,
+)
+
+fun groupEdits(edits: List<EditDiff>, localKeptIds: Set<String> = emptySet()): List<EditGroup> {
+    if (edits.isEmpty()) return emptyList()
+    val grouped = LinkedHashMap<String, MutableList<EditDiff>>()
+    for (edit in edits) {
+        val key = edit.runId?.takeIf { it.isNotBlank() } ?: "single:${edit.id}"
+        grouped.getOrPut(key) { mutableListOf() }.add(edit)
+    }
+    return grouped.entries.map { (key, list) ->
+        val runId = list.firstOrNull()?.runId?.takeIf { it.isNotBlank() }
+        val fileEntries = mutableListOf<EditFileEntry>()
+        val uniqueLabels = LinkedHashSet<String>()
+        var totalAdded = 0
+        var totalRemoved = 0
+        for (edit in list) {
+            val labels = edit.label.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf(edit.label) }
+            val lines = edit.diff.lines()
+            val editAdded = lines.count { it.startsWith("+") && !it.startsWith("+++") }
+            val editRemoved = lines.count { it.startsWith("-") && !it.startsWith("---") }
+            totalAdded += editAdded
+            totalRemoved += editRemoved
+            val isLocallyKept = edit.id in localKeptIds
+            for (lbl in labels) {
+                uniqueLabels.add(lbl)
+                val fileKept = isLocallyKept || !edit.keptAt.isNullOrBlank() || edit.keptFiles.any { it.endsWith(lbl) || lbl.endsWith(it) }
+                val fileReverted = !edit.revertedAt.isNullOrBlank() || edit.revertedFiles.any { it.endsWith(lbl) || lbl.endsWith(it) }
+                fileEntries.add(
+                    EditFileEntry(
+                        edit = edit,
+                        label = lbl,
+                        diffLines = lines,
+                        added = editAdded,
+                        removed = editRemoved,
+                        kept = fileKept,
+                        reverted = fileReverted,
+                    ),
+                )
+            }
+        }
+        EditGroup(
+            key = key,
+            runId = runId,
+            edits = list,
+            files = fileEntries,
+            fileCount = uniqueLabels.size.coerceAtLeast(1),
+            added = totalAdded,
+            removed = totalRemoved,
+            allKept = list.all { it.id in localKeptIds || !it.keptAt.isNullOrBlank() },
+            allReverted = list.all { !it.revertedAt.isNullOrBlank() },
+        )
+    }
+}
 
 data class RunStep(
     val id: String,
