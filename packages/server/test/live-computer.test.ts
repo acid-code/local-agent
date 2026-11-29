@@ -236,4 +236,27 @@ describe('live computer panel and proxy auth', () => {
     expect(tabCalls).toEqual(['https://example.com/after']);
     expect((await browser.status()).interactiveOpen).toBe(false);
   });
+
+  it('streams live shell lifecycle events (startShell, appendShellOutput, finishShell) and caps tail length', async () => {
+    const bus = new Bus();
+    const events: { type: string; [k: string]: unknown }[] = [];
+    const off = bus.subscribeAll((e) => events.push(e as { type: string; [k: string]: unknown }));
+    const control = new ComputerControl(bus);
+
+    const id = control.startShell({ runId: 'run_live', persona: 'Coder', command: './gradlew assembleDebug' });
+    expect(events[0]?.type).toBe('computer_shell_tail');
+    expect(control.shellTail('run_live')[0]).toMatchObject({ id, status: 'running', code: null, output: '' });
+
+    control.appendShellOutput(id, 'Compiling :app\n');
+    expect(events.some((e) => e.type === 'computer_shell_chunk' && e.id === id && e.chunk === 'Compiling :app\n')).toBe(true);
+
+    const bigOutput = 'x'.repeat(10_000);
+    control.finishShell(id, { output: bigOutput, code: 0 });
+    const entry = control.shellTail('run_live')[0]!;
+    expect(entry.status).toBe('completed');
+    expect(entry.code).toBe(0);
+    expect(entry.output.length).toBe(8000);
+    expect(events.at(-1)?.type).toBe('computer_shell_tail');
+    off();
+  });
 });

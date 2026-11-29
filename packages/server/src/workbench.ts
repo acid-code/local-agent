@@ -105,7 +105,12 @@ export class Workbench {
     return null;
   }
 
-  async run(command: string, cwd: string, timeoutMs = 5 * 60_000): Promise<{ output: string; code: number } | null> {
+  async run(
+    command: string,
+    cwd: string,
+    timeoutMs = 5 * 60_000,
+    opts?: { onOutput?: (chunk: string) => void },
+  ): Promise<{ output: string; code: number } | null> {
     const inside = this.containerPath(cwd);
     if (!inside) return null;
     await this.ensure();
@@ -113,7 +118,7 @@ export class Workbench {
     this.activeCommands += 1;
     try {
       const safeCmd = rewriteSandboxCommand(command, cwd, inside);
-      return await this.docker.exec(WORKBENCH_NAME, ['bash', '-lc', wrapCommand(safeCmd)], inside, timeoutMs);
+      return await this.docker.exec(WORKBENCH_NAME, ['bash', '-lc', wrapCommand(safeCmd)], inside, timeoutMs, opts);
     } finally {
       this.activeCommands = Math.max(0, this.activeCommands - 1);
       this.lastUsed = Date.now();

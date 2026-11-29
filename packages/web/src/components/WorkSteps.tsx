@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { AlertCircle, Bot, Brain, CheckCircle2, ChevronRight, Container, FileCode2, FilePen, FileText, Globe, Pause, RotateCcw, Search, Sparkles, SquareTerminal, Users, Wrench, X } from 'lucide-react';
 import { MiniAgentCard, formatPrefillEta, type LivePrefillState, type MiniAgentRow } from './ChatUpgrades';
 import { Markdown } from './Markdown';
@@ -208,8 +208,16 @@ export function PlanProgressPill({
   );
 }
 
-type GroupProps = { group: WorkGroup; live: boolean; diffs: string[]; helpers?: MiniAgentRow[]; onStopHelper?: (id: string) => Promise<void> | void; defaultOpen?: boolean; liveThought?: string; liveFocus?: string; livePhase?: string; livePrefill?: LivePrefillState | null };
+type GroupProps = { group: WorkGroup; live: boolean; diffs: string[]; helpers?: MiniAgentRow[]; onStopHelper?: (id: string) => Promise<void> | void; defaultOpen?: boolean; liveThought?: string; liveFocus?: string; livePhase?: string; livePrefill?: LivePrefillState | null; liveToolOutputs?: Record<string, string> };
 const sameDiffs = (a: string[], b: string[]) => a.length === b.length && a.every((d, i) => d === b[i]);
+const sameOutputs = (a?: Record<string, string>, b?: Record<string, string>) => {
+  if (a === b) return true;
+  if (!a || !b) return (!a || Object.keys(a).length === 0) && (!b || Object.keys(b).length === 0);
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every((k) => a[k] === b[k]);
+};
 const sameHelpers = (a: MiniAgentRow[] = [], b: MiniAgentRow[] = []) => a.length === b.length
   && a.every((h, i) => {
     const o = b[i]!;
@@ -226,9 +234,10 @@ export const WorkGroupView = memo(WorkGroupViewInner, (a: GroupProps, b: GroupPr
   && (a.livePrefill?.cached ?? -1) === (b.livePrefill?.cached ?? -1)
   && (a.livePrefill?.etaSec ?? -1) === (b.livePrefill?.etaSec ?? -1)
   && (a.livePrefill?.done ?? false) === (b.livePrefill?.done ?? false)
+  && sameOutputs(a.liveToolOutputs, b.liveToolOutputs)
   && sameGroup(a.group, b.group) && sameDiffs(a.diffs, b.diffs) && sameHelpers(a.helpers, b.helpers));
 
-function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, defaultOpen, liveThought, liveFocus, livePhase, livePrefill }: GroupProps) {
+function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, defaultOpen, liveThought, liveFocus, livePhase, livePrefill, liveToolOutputs }: GroupProps) {
   const [open, setOpen] = useState(Boolean(defaultOpen || live));
   const stats = diffs.length ? diffStats(diffs) : null;
   const duration = formatDuration(group.durationMs);
@@ -257,7 +266,7 @@ function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, default
       </button>
       {open && (
         <ol className="work-rows">
-          {group.rows.map((row) => <WorkRowView key={row.id} row={row} live={live} />)}
+          {group.rows.map((row) => <WorkRowView key={row.id} row={row} live={live} liveOutput={row.type === 'step' && row.callId ? liveToolOutputs?.[row.callId] : undefined} />)}
           {liveThought && <LiveThoughtRow text={liveThought} />}
           {activePrefill && (
             <li className="work-prefill-row">
@@ -285,12 +294,12 @@ function WorkGroupViewInner({ group, live, diffs, helpers, onStopHelper, default
   );
 }
 
-const WorkRowView = memo(function WorkRowView({ row, live }: { row: WorkRow; live: boolean }) {
+const WorkRowView = memo(function WorkRowView({ row, live, liveOutput }: { row: WorkRow; live: boolean; liveOutput?: string }) {
   if (row.type === 'narration') return <li className="work-narration" dir="auto"><Markdown text={row.text} /></li>;
   if (row.type === 'thought') return <ThoughtRow text={row.text} />;
   // A step without a result in a run that is no longer live did not finish: it was stopped, not still running.
-  return <StepRow step={row} stopped={row.pending && !live} />;
-}, (a, b) => a.live === b.live && sameRow(a.row, b.row));
+  return <StepRow step={row} stopped={row.pending && !live} liveOutput={liveOutput} />;
+}, (a, b) => a.live === b.live && (a.liveOutput ?? '') === (b.liveOutput ?? '') && sameRow(a.row, b.row));
 
 function ThoughtRow({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
@@ -307,10 +316,25 @@ function ThoughtRow({ text }: { text: string }) {
   );
 }
 
-function StepRow({ step, stopped }: { step: WorkStep; stopped: boolean }) {
+function StepRow({ step, stopped, liveOutput }: { step: WorkStep; stopped: boolean; liveOutput?: string }) {
   const [open, setOpen] = useState(false);
+  const termRef = useRef<HTMLPreElement | null>(null);
+  const followRef = useRef(true);
   const Icon = ICONS[step.icon] ?? Wrench;
   const argsText = step.args ? JSON.stringify(step.args, null, 2) : '';
+  const effectiveOutput = step.output || liveOutput || '';
+  const isLiveCommand = step.pending && !stopped && step.icon === 'command';
+  const shownOutput = step.icon === 'command'
+    ? (effectiveOutput.length > 12000 ? `…\n${effectiveOutput.slice(-12000)}` : effectiveOutput)
+    : `${effectiveOutput.slice(0, 6000)}${effectiveOutput.length > 6000 ? '\n…' : ''}`;
+
+  useEffect(() => {
+    const el = termRef.current;
+    if (open && el && step.icon === 'command' && followRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [open, shownOutput, step.icon]);
+
   return (
     <li className={`work-step${open ? ' open' : ''}${step.failed ? ' failed' : ''}${step.pending && !stopped ? ' pending' : ''}${stopped ? ' stopped' : ''}`}>
       <button type="button" className="work-row" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
@@ -323,13 +347,39 @@ function StepRow({ step, stopped }: { step: WorkStep; stopped: boolean }) {
           <span key={file} className="work-file mono" title={file}><FileCode2 size={12} aria-hidden />{file.split('/').pop()}</span>
         ))}
         <span className="work-spacer" />
+        {isLiveCommand && <span className="work-live-pill">LIVE</span>}
         {stopped ? <span className="work-time faint">{t('stopped')}</span> : step.pending ? <span className="work-time faint">{t('running…')}</span> : step.durationMs != null && <span className="work-time faint">{formatDuration(step.durationMs)}</span>}
       </button>
       {open && (
         <div className="work-detail">
           {argsText && <><div className="work-detail-label">{t('Input')}</div><pre className="mono">{argsText.slice(0, 4000)}</pre></>}
-          {step.output && <><div className="work-detail-label">{step.icon === 'edit' && /^[-+@]/m.test(step.output) ? t('Diff') : t('Output')}</div><pre className="mono">{step.output.slice(0, 6000)}{step.output.length > 6000 ? '\n…' : ''}</pre></>}
-          {!argsText && !step.output && <p className="faint">{t('No details were recorded for this step.')}</p>}
+          {(effectiveOutput || isLiveCommand) && (
+            <>
+              <div className="work-detail-label">
+                {step.icon === 'edit' && /^[-+@]/m.test(effectiveOutput)
+                  ? t('Diff')
+                  : isLiveCommand
+                    ? 'Terminal (live)'
+                    : t('Output')}
+              </div>
+              {step.icon === 'command' ? (
+                <pre
+                  ref={termRef}
+                  className="mono work-term-out"
+                  dir="ltr"
+                  onScroll={(e) => {
+                    const el = e.currentTarget;
+                    followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+                  }}
+                >
+                  {shownOutput || 'Running — waiting for output…'}
+                </pre>
+              ) : (
+                <pre className="mono">{shownOutput}</pre>
+              )}
+            </>
+          )}
+          {!argsText && !effectiveOutput && !isLiveCommand && <p className="faint">{t('No details were recorded for this step.')}</p>}
         </div>
       )}
     </li>

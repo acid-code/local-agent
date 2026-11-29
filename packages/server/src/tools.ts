@@ -45,6 +45,7 @@ export interface ToolContext {
   enterPlanMode?: (goal?: string, reason?: string) => void;
   exitPlanMode?: (input: { steps?: string[]; checks?: string[]; summary?: string }) => void;
   autoDiagnostics?: boolean;
+  onOutput?: (chunk: string) => void;
 }
 
 export interface Tool {
@@ -467,13 +468,22 @@ export const BUILTIN_TOOLS: Tool[] = [
         effectiveCommand = `export HTTP_PROXY='${safeProxy}' HTTPS_PROXY='${safeProxy}' http_proxy='${safeProxy}' https_proxy='${safeProxy}' NO_PROXY='${noProxy}' no_proxy='${noProxy}'; ${command}`;
       }
       if (ctx.sandbox !== 'host' && ctx.docker.available() && ctx.workbench && workbenchEnabled()) {
+        const shellId = ctx.computer?.startShell({ runId: ctx.runId ?? null, persona: ctx.agent.name, command });
         try {
-          const result = await ctx.workbench.run(effectiveCommand, cwd, shellTimeoutMs());
+          const result = await ctx.workbench.run(effectiveCommand, cwd, shellTimeoutMs(), {
+            onOutput: (chunk) => {
+              ctx.onOutput?.(chunk);
+              if (shellId) ctx.computer?.appendShellOutput(shellId, chunk);
+            },
+          });
           if (result) {
-            ctx.computer?.recordShell({ runId: ctx.runId ?? null, persona: ctx.agent.name, command, output: result.output, code: result.code });
+            if (shellId) ctx.computer?.finishShell(shellId, result);
+            else ctx.computer?.recordShell({ runId: ctx.runId ?? null, persona: ctx.agent.name, command, output: result.output, code: result.code });
             return `exit ${result.code}\n${clipToolOutput(result.output)}`;
           }
+          if (shellId) ctx.computer?.finishShell(shellId, { output: '', code: 1 });
         } catch (error) {
+          if (shellId) ctx.computer?.finishShell(shellId, { output: (error as Error).message, code: 1 });
           ctx.store.addLog('warn', `Workbench unavailable, using a throwaway container: ${(error as Error).message}`, undefined, 'workbench');
         }
       }
@@ -771,8 +781,10 @@ function hostJail(command: string, ctx: ToolContext, cwd = ctx.workspace): Promi
     });
     let output = '';
     const take = (chunk: Buffer) => {
-      output += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      output += text;
       if (output.length > 64_000) output = output.slice(0, 64_000);
+      ctx.onOutput?.(text);
     };
     child.stdout.on('data', take);
     child.stderr.on('data', take);

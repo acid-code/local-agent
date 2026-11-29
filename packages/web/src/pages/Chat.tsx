@@ -65,6 +65,7 @@ export function Chat() {
   const [streaming, setStreaming] = useState('');
   const [liveTps, setLiveTps] = useState<number | null>(null);
   const [livePrefill, setLivePrefill] = useState<LivePrefillState | null>(null);
+  const [liveToolOutputs, setLiveToolOutputs] = useState<Record<string, string>>({});
   const streamMetricsRef = useRef<{ startedAt: number; chunks: number; chars: number }>({ startedAt: 0, chunks: 0, chars: 0 });
   const resetLiveMetrics = () => {
     streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0 };
@@ -253,6 +254,7 @@ export function Chat() {
       if (switching) {
         setRunError(null);
         setLastModel('');
+        setLiveToolOutputs({});
       }
       // Attach to a reply already running in this chat and hydrate any in-progress streamed output; drop the stream of a chat we left.
       if (data.activeRun) {
@@ -265,6 +267,7 @@ export function Chat() {
         setLiveFocus(data.live?.focus || '');
         setLivePhase(data.live?.phase || '');
         setRunStartedAt(data.live?.startedAt || null);
+        setLiveToolOutputs(((data.live as { toolOutputs?: Record<string, string> } | null)?.toolOutputs) ?? {});
         setWaitInfo((data.live as { waitInfo?: unknown } | null)?.waitInfo ?? null);
         streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0 };
         setLiveTps(null);
@@ -510,6 +513,11 @@ export function Chat() {
           if (data.activeRun && data.activeRun.id !== runIdRef.current) adopt(data.activeRun.id, data.live?.status || data.activeRun.status);
           // Same run still going after a reconnect: its own stream may have died with the connection, so reopen it.
           else if (!wasFirst && data.activeRun) setRunReconnect((n) => n + 1);
+          if (data.live?.toolOutputs && typeof data.live.toolOutputs === 'object') {
+            setLiveToolOutputs(data.live.toolOutputs as Record<string, string>);
+          } else if (!data.activeRun) {
+            setLiveToolOutputs({});
+          }
           if (!wasFirst && Array.isArray(data.messages)) {
             setMessages((prev) => snapshotDiffers(prev, data.messages) ? keepIdentity(prev, mergeSnapshot(prev, data.messages)) : prev);
             // The run this page streamed ended while the connection was down: load its final state.
@@ -575,6 +583,7 @@ export function Chat() {
         streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0 };
         setLiveTps(null);
         setLivePrefill((data.prefill as LivePrefillState | null | undefined) ?? null);
+        setLiveToolOutputs((data.toolOutputs && typeof data.toolOutputs === 'object') ? (data.toolOutputs as Record<string, string>) : {});
         if (Array.isArray(data.messages) && data.run?.sessionId === currentRef.current) {
           setMessages((prev) => (data.messages.length >= prev.length ? keepIdentity(prev, data.messages as Message[]) : prev));
         }
@@ -647,8 +656,25 @@ export function Chat() {
         const cur = currentRef.current;
         if (['tasks', 'plan', 'enter_plan_mode', 'exit_plan_mode'].includes(data.step.name) && data.step.status === 'completed' && cur) void api<{ plan: Plan | null }>(`/api/sessions/${cur}?limit=1`).then((fresh) => setPlan(fresh.plan)).catch(() => undefined);
       }
+      if (data.type === 'tool_output' && data.toolCallId && typeof data.delta === 'string') {
+        const callId = String(data.toolCallId);
+        const delta = data.delta;
+        setLiveToolOutputs((prev) => ({
+          ...prev,
+          [callId]: ((prev[callId] ?? '') + delta).slice(-32_000),
+        }));
+      }
       if (data.type === 'message') {
         if (data.message?.sessionId && data.message.sessionId !== currentRef.current) return;
+        if (data.message?.role === 'tool' && data.message?.toolCallId) {
+          const cid = String(data.message.toolCallId);
+          setLiveToolOutputs((prev) => {
+            if (!(cid in prev)) return prev;
+            const next = { ...prev };
+            delete next[cid];
+            return next;
+          });
+        }
         const buffer = streamFlushRef.current;
         if (buffer.textTimer != null) window.clearTimeout(buffer.textTimer);
         if (buffer.thinkingTimer != null) window.clearTimeout(buffer.thinkingTimer);
@@ -698,6 +724,7 @@ export function Chat() {
         setLiveFocus('');
         setLivePhase('');
         setRunStartedAt(null);
+        setLiveToolOutputs({});
         resetLiveMetrics();
         setStatus(data.run?.status || 'completed');
         if (data.run?.modelId) setLastModel(modelsRef.current.find((model) => model.id === data.run.modelId)?.name || String(data.run.modelId));
@@ -1398,7 +1425,7 @@ export function Chat() {
               const runs = new Set(item.runIds);
               const runHelpers = miniAgents.filter((h) => h.parentRunId && runs.has(h.parentRunId));
               const skills = live ? [] : savedSkills(item);
-              const view = <WorkGroupView key={item.id} group={item} live={live} liveThought={live && thoughtInGroup ? thinking : undefined} liveFocus={live ? liveFocus : undefined} livePhase={live ? livePhase : undefined} livePrefill={live ? livePrefill : null} diffs={edits.filter((edit) => edit.runId && runs.has(edit.runId)).map((edit) => edit.diff)} helpers={runHelpers} onStopHelper={stopMiniAgent} />;
+              const view = <WorkGroupView key={item.id} group={item} live={live} liveThought={live && thoughtInGroup ? thinking : undefined} liveFocus={live ? liveFocus : undefined} livePhase={live ? livePhase : undefined} livePrefill={live ? livePrefill : null} liveToolOutputs={live ? liveToolOutputs : undefined} diffs={edits.filter((edit) => edit.runId && runs.has(edit.runId)).map((edit) => edit.diff)} helpers={runHelpers} onStopHelper={stopMiniAgent} />;
               if (!skills.length) return view;
               return <div key={item.id}>{view}{skills.map((skill) => <SkillSavedNotice key={skill.slug} slug={skill.slug} version={skill.version} />)}</div>;
             }

@@ -14,7 +14,7 @@ import {
   workbenchEnabled,
   wrapCommand,
 } from '../src/workbench.js';
-import { DockerCtl } from '../src/docker.js';
+import { DockerCtl, StreamDemuxer } from '../src/docker.js';
 
 function fakeDocker() {
   const execCalls: { name: string; cmd: string[]; cwd: string; timeoutMs: number }[] = [];
@@ -271,5 +271,53 @@ describe('shared workbench', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  it('StreamDemuxer handles split Docker frame headers, multi-frames, and raw streams, and exec streams live chunks', async () => {
+    const frame = (type: 1 | 2, text: string) => {
+      const payload = Buffer.from(text, 'utf8');
+      const hdr = Buffer.alloc(8);
+      hdr[0] = type;
+      hdr.writeUInt32BE(payload.length, 4);
+      return Buffer.concat([hdr, payload]);
+    };
+
+    const demuxer = new StreamDemuxer();
+    const both = Buffer.concat([frame(1, 'hello '), frame(2, 'world')]);
+    // Split across the 8-byte header (bytes 0..3, then 3..14 finishes frame 1, then frame 2).
+    expect(demuxer.push(both.subarray(0, 3))).toBe('');
+    expect(demuxer.push(both.subarray(3, 14))).toBe('hello ');
+    expect(demuxer.push(both.subarray(14))).toBe('world');
+    expect(demuxer.flush()).toBe('');
+
+    const rawDemuxer = new StreamDemuxer();
+    expect(rawDemuxer.push(Buffer.from('plain '))).toBe('plain ');
+    expect(rawDemuxer.push(Buffer.from('text'))).toBe('text');
+    expect(rawDemuxer.flush()).toBe('');
+
+    const ctl = new DockerCtl(undefined, { DOCKER_HOST: 'tcp://127.0.0.1:2375' });
+    const streamed: string[] = [];
+    (ctl as any).client = {
+      getContainer: () => ({
+        exec: async () => ({
+          start: async () => {
+            const stream = new PassThrough();
+            queueMicrotask(() => {
+              stream.write(frame(1, 'step 1\n'));
+              stream.write(frame(2, 'step 2\n'));
+              stream.end();
+            });
+            return stream;
+          },
+          inspect: async () => ({ ExitCode: 0 }),
+        }),
+      }),
+    };
+    const res = await ctl.exec(WORKBENCH_NAME, ['echo', 'hi'], '/workspaces', 10_000, {
+      onOutput: (chunk) => streamed.push(chunk),
+    });
+    expect(res.code).toBe(0);
+    expect(streamed.join('')).toBe('step 1\nstep 2\n');
+    expect(res.output).toBe('step 1\nstep 2\n');
   });
 });

@@ -249,8 +249,10 @@ export function InlineDiffCard({
   );
 }
 
-/** One run-level summary with an expandable list of changed files. */
+/** One run-level summary with an expandable list of changed files; collapses multiple runs into one compact bar. */
 export function BulkDiffCard({ edits, onChanged }: { edits: DiffEdit[]; onChanged: () => void | Promise<void> }) {
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [showDone, setShowDone] = useState(false);
   const [openGroup, setOpenGroup] = useState<string | null>(null);
   const [openFile, setOpenFile] = useState<string | null>(null);
   const groups = new Map<string, DiffEdit[]>();
@@ -261,96 +263,158 @@ export function BulkDiffCard({ edits, onChanged }: { edits: DiffEdit[]; onChange
     groups.set(key, group);
   }
 
+  const groupEntries = [...groups.entries()].map(([key, group]) => {
+    const files = [...new Set(group.flatMap((edit) => edit.label.split(',').map((label) => label.trim()).filter(Boolean)))];
+    const lines = group.flatMap((edit) => (edit.diff || '').split('\n'));
+    const added = lines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).length;
+    const removed = lines.filter((line) => line.startsWith('-') && !line.startsWith('---')).length;
+    const kept = group.every((edit) => Boolean(edit.keptAt));
+    const reverted = group.every((edit) => Boolean(edit.revertedAt));
+    return { key, group, files, added, removed, kept, reverted };
+  });
+
+  if (groupEntries.length === 0) return null;
+
+  const renderGroupCard = ({ key, group, files, added, removed, kept, reverted }: (typeof groupEntries)[number]) => {
+    const bulkOpen = openGroup === key;
+    return (
+      <div className="bulk-diff" key={key}>
+        <div className="bulk-diff-head">
+          <button type="button" className="bulk-diff-toggle" onClick={() => { setOpenGroup((value) => value === key ? null : key); setOpenFile(null); }}>
+            {bulkOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+            <span className="bulk-diff-title"><strong>{files.length} {files.length === 1 ? t('file') : t('files')} changed</strong></span>
+          </button>
+          <span className="diff-stat add">+{added}</span>
+          <span className="diff-stat del">-{removed}</span>
+          <div className="bulk-diff-actions">
+            {kept ? (
+              <span className="badge ok"><Check size={12} aria-hidden /> {t('Kept')}</span>
+            ) : (
+              <button type="button" className="btn ghost small" onClick={async () => { await Promise.all(group.map((edit) => post(`/api/edits/${edit.id}/keep`, {}))); await onChanged(); }}>
+                <Check size={13} aria-hidden /> {t('Keep')}
+              </button>
+            )}
+            {key.startsWith('single:') ? (
+              <button type="button" className="btn ghost small" disabled={reverted} onClick={async () => { await Promise.all(group.map((edit) => post(`/api/edits/${edit.id}/revert`, {}))); await onChanged(); }}>
+                <RotateCcw size={13} aria-hidden /> {t('Undo')}
+              </button>
+            ) : (
+              <button type="button" className="btn ghost small" disabled={reverted} onClick={async () => { await post(`/api/runs/${key}/rollback`, {}); await onChanged(); }}>
+                <RotateCcw size={13} aria-hidden /> {t('Undo')}
+              </button>
+            )}
+            <button type="button" className="icon-btn" title={t('Copy file names')} aria-label={t('Copy file names')} onClick={() => { void navigator.clipboard?.writeText(files.join('\n')); }}>
+              <Copy size={14} aria-hidden />
+            </button>
+          </div>
+        </div>
+        {bulkOpen && (
+          <div className="bulk-diff-files">
+            {group.map((edit) => {
+              const labels = edit.label.split(',').map((label) => label.trim()).filter(Boolean);
+              const editLines = (edit.diff || '').split('\n');
+              const editAdded = editLines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).length;
+              const editRemoved = editLines.filter((line) => line.startsWith('-') && !line.startsWith('---')).length;
+              return labels.map((label) => {
+                const keptFile = Boolean(edit.keptAt) || edit.keptFiles.some((item) => item.endsWith(label) || label.endsWith(item));
+                const revertedFile = Boolean(edit.revertedAt) || edit.revertedFiles.some((item) => item.endsWith(label) || label.endsWith(item));
+                return (
+                  <div className="bulk-file" key={`${edit.id}:${label}`}>
+                    <div className="bulk-file-row">
+                      <button type="button" className="bulk-file-head" onClick={() => setOpenFile(openFile === `${edit.id}:${label}` ? null : `${edit.id}:${label}`)}>
+                        {openFile === `${edit.id}:${label}` ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+                        <FileCode2 size={13} aria-hidden />
+                        <span className="mono ellipsis">{label}</span>
+                        <span className="diff-stat add">+{editAdded}</span>
+                        <span className="diff-stat del">-{editRemoved}</span>
+                      </button>
+                      <div className="bulk-file-actions">
+                        {keptFile ? <span className="badge ok"><Check size={12} aria-hidden /> {t('Kept')}</span> : (
+                          <button type="button" className="btn ghost small" onClick={async () => { await post(`/api/edits/${edit.id}/keep`, { path: label }); await onChanged(); }}>
+                            <Check size={12} aria-hidden /> {t('Keep')}
+                          </button>
+                        )}
+                        <button type="button" className="btn ghost small" disabled={revertedFile} onClick={async () => { await post(`/api/edits/${edit.id}/revert-file`, { path: label }); await onChanged(); }}>
+                          <RotateCcw size={12} aria-hidden /> {t('Undo')}
+                        </button>
+                      </div>
+                    </div>
+                    {openFile === `${edit.id}:${label}` && (
+                      <pre className="diff-body mono">
+                        {editLines.slice(0, 140).map((line, index) => {
+                          const cls = line.startsWith('@@') ? 'hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'add' : line.startsWith('-') && !line.startsWith('---') ? 'del' : 'ctx';
+                          return <div key={index} className={`diff-line ${cls}`}>{line || ' '}</div>;
+                        })}
+                        {editLines.length > 140 && <div className="diff-line hunk">{t('… {0} more lines', [editLines.length - 140])}</div>}
+                      </pre>
+                    )}
+                  </div>
+                );
+              });
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  if (groupEntries.length === 1) {
+    return <div className="bulk-diff-list">{renderGroupCard(groupEntries[0]!)}</div>;
+  }
+
+  const allFiles = [...new Set(groupEntries.flatMap((g) => g.files))];
+  const totalAdded = groupEntries.reduce((sum, g) => sum + g.added, 0);
+  const totalRemoved = groupEntries.reduce((sum, g) => sum + g.removed, 0);
+  const pendingGroups = groupEntries.filter((g) => !g.kept && !g.reverted);
+  const doneGroups = groupEntries.filter((g) => g.kept || g.reverted);
+  const pendingEdits = pendingGroups.flatMap((g) => g.group);
+  const visibleGroups = pendingGroups.length > 0
+    ? (showDone ? [...pendingGroups, ...doneGroups] : pendingGroups)
+    : groupEntries;
+
   return (
     <div className="bulk-diff-list">
-      {[...groups.entries()].map(([key, group]) => {
-        const files = [...new Set(group.flatMap((edit) => edit.label.split(',').map((label) => label.trim()).filter(Boolean)))];
-        const lines = group.flatMap((edit) => (edit.diff || '').split('\n'));
-        const added = lines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).length;
-        const removed = lines.filter((line) => line.startsWith('-') && !line.startsWith('---')).length;
-        const bulkOpen = openGroup === key;
-        const bulkKept = group.every((edit) => Boolean(edit.keptAt));
-        const bulkReverted = group.every((edit) => Boolean(edit.revertedAt));
-        return (
-          <div className="bulk-diff" key={key}>
-            <div className="bulk-diff-head">
-              <button type="button" className="bulk-diff-toggle" onClick={() => { setOpenGroup((value) => value === key ? null : key); setOpenFile(null); }}>
-                {bulkOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
-                <span className="bulk-diff-title"><strong>{files.length} {files.length === 1 ? t('file') : t('files')} changed</strong></span>
+      <div className="bulk-diff bulk-diff-summary">
+        <div className="bulk-diff-head">
+          <button type="button" className="bulk-diff-toggle" onClick={() => setSummaryOpen((v) => !v)}>
+            {summaryOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+            <span className="bulk-diff-title">
+              <strong>{allFiles.length} {allFiles.length === 1 ? t('file') : t('files')} changed · {groupEntries.length} runs</strong>
+            </span>
+          </button>
+          <span className="diff-stat add">+{totalAdded}</span>
+          <span className="diff-stat del">-{totalRemoved}</span>
+          <div className="bulk-diff-actions">
+            {pendingEdits.length > 0 ? (
+              <button
+                type="button"
+                className="btn ghost small"
+                onClick={async () => {
+                  await Promise.all(pendingEdits.map((edit) => post(`/api/edits/${edit.id}/keep`, {})));
+                  await onChanged();
+                }}
+              >
+                <Check size={13} aria-hidden /> Keep all
               </button>
-              <span className="diff-stat add">+{added}</span>
-              <span className="diff-stat del">-{removed}</span>
-              <div className="bulk-diff-actions">
-                {bulkKept ? (
-                  <span className="badge ok"><Check size={12} aria-hidden /> {t('Kept')}</span>
-                ) : (
-                  <button type="button" className="btn ghost small" onClick={async () => { await Promise.all(group.map((edit) => post(`/api/edits/${edit.id}/keep`, {}))); await onChanged(); }}>
-                    <Check size={13} aria-hidden /> {t('Keep')}
-                  </button>
-                )}
-                {key.startsWith('single:') ? (
-                  <button type="button" className="btn ghost small" disabled={bulkReverted} onClick={async () => { await Promise.all(group.map((edit) => post(`/api/edits/${edit.id}/revert`, {}))); await onChanged(); }}>
-                    <RotateCcw size={13} aria-hidden /> {t('Undo')}
-                  </button>
-                ) : (
-                  <button type="button" className="btn ghost small" disabled={bulkReverted} onClick={async () => { await post(`/api/runs/${key}/rollback`, {}); await onChanged(); }}>
-                    <RotateCcw size={13} aria-hidden /> {t('Undo')}
-                  </button>
-                )}
-                <button type="button" className="icon-btn" title={t('Copy file names')} aria-label={t('Copy file names')} onClick={() => { void navigator.clipboard?.writeText(files.join('\n')); }}>
-                  <Copy size={14} aria-hidden />
-                </button>
-              </div>
-            </div>
-            {bulkOpen && (
-              <div className="bulk-diff-files">
-                {group.map((edit) => {
-                  const labels = edit.label.split(',').map((label) => label.trim()).filter(Boolean);
-                  const editLines = (edit.diff || '').split('\n');
-                  const editAdded = editLines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).length;
-                  const editRemoved = editLines.filter((line) => line.startsWith('-') && !line.startsWith('---')).length;
-                  return labels.map((label) => {
-                    const keptFile = Boolean(edit.keptAt) || edit.keptFiles.some((item) => item.endsWith(label) || label.endsWith(item));
-                    const revertedFile = Boolean(edit.revertedAt) || edit.revertedFiles.some((item) => item.endsWith(label) || label.endsWith(item));
-                    return (
-                      <div className="bulk-file" key={`${edit.id}:${label}`}>
-                        <div className="bulk-file-row">
-                          <button type="button" className="bulk-file-head" onClick={() => setOpenFile(openFile === `${edit.id}:${label}` ? null : `${edit.id}:${label}`)}>
-                            {openFile === `${edit.id}:${label}` ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
-                            <FileCode2 size={13} aria-hidden />
-                            <span className="mono ellipsis">{label}</span>
-                            <span className="diff-stat add">+{editAdded}</span>
-                            <span className="diff-stat del">-{editRemoved}</span>
-                          </button>
-                          <div className="bulk-file-actions">
-                            {keptFile ? <span className="badge ok"><Check size={12} aria-hidden /> {t('Kept')}</span> : (
-                              <button type="button" className="btn ghost small" onClick={async () => { await post(`/api/edits/${edit.id}/keep`, { path: label }); await onChanged(); }}>
-                                <Check size={12} aria-hidden /> {t('Keep')}
-                              </button>
-                            )}
-                            <button type="button" className="btn ghost small" disabled={revertedFile} onClick={async () => { await post(`/api/edits/${edit.id}/revert-file`, { path: label }); await onChanged(); }}>
-                              <RotateCcw size={12} aria-hidden /> {t('Undo')}
-                            </button>
-                          </div>
-                        </div>
-                        {openFile === `${edit.id}:${label}` && (
-                          <pre className="diff-body mono">
-                            {editLines.slice(0, 140).map((line, index) => {
-                              const cls = line.startsWith('@@') ? 'hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'add' : line.startsWith('-') && !line.startsWith('---') ? 'del' : 'ctx';
-                              return <div key={index} className={`diff-line ${cls}`}>{line || ' '}</div>;
-                            })}
-                            {editLines.length > 140 && <div className="diff-line hunk">{t('… {0} more lines', [editLines.length - 140])}</div>}
-                          </pre>
-                        )}
-                      </div>
-                    );
-                  });
-                })}
-              </div>
+            ) : (
+              <span className="badge ok"><Check size={12} aria-hidden /> {t('Kept')}</span>
+            )}
+            <button type="button" className="icon-btn" title={t('Copy file names')} aria-label={t('Copy file names')} onClick={() => { void navigator.clipboard?.writeText(allFiles.join('\n')); }}>
+              <Copy size={14} aria-hidden />
+            </button>
+          </div>
+        </div>
+        {summaryOpen && (
+          <div className="bulk-diff-batches">
+            {visibleGroups.map((entry) => renderGroupCard(entry))}
+            {pendingGroups.length > 0 && doneGroups.length > 0 && (
+              <button type="button" className="btn ghost small bulk-diff-done-toggle" onClick={() => setShowDone((v) => !v)}>
+                {showDone ? 'Hide' : 'Show'} {doneGroups.length} kept earlier
+              </button>
             )}
           </div>
-        );
-      })}
+        )}
+      </div>
     </div>
   );
 }

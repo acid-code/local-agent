@@ -86,7 +86,7 @@ const PLAN_READONLY_BLOCKED = new Set(['apply_patch', 'write_file', 'create_file
 
 export class Engine {
   private readonly inflight = new Map<string, { abort: AbortController; paused: boolean; resumePause: () => void }>();
-  private readonly liveStreams = new Map<string, { text: string; thinking: string; status: string; detail?: string; waitInfo?: unknown; focus?: string; phase?: WorkPhase; startedAt?: string; prefill?: PrefillSnapshot | null }>();
+  private readonly liveStreams = new Map<string, { text: string; thinking: string; status: string; detail?: string; waitInfo?: unknown; focus?: string; phase?: WorkPhase; startedAt?: string; prefill?: PrefillSnapshot | null; toolOutputs?: Record<string, string> }>();
   private readonly livePrefills = new Map<'main' | 'uncensored', { runId: string; snapshot: PrefillSnapshot; updatedAt: number }>();
   private readonly lastContext = new Map<string, { modelId: string; breakdown: ContextBreakdown }>();
   private readonly compacting = new Set<string>();
@@ -2035,8 +2035,46 @@ export class Engine {
         this.autonomy.noteProgress(run.cursor.helperId, { tool: call.name, summary: stepSummary, status: 'running', at: now() });
       }
       const started = Date.now();
+      let pendingOutput = '';
+      let outputTimer: ReturnType<typeof setTimeout> | null = null;
+      let outputEmitted = false;
+      const flushToolOutput = () => {
+        if (outputTimer) { clearTimeout(outputTimer); outputTimer = null; }
+        if (!pendingOutput) return;
+        const delta = pendingOutput;
+        pendingOutput = '';
+        this.bus.publish({ type: 'tool_output', runId: run.id, stepId: step.id, toolCallId: call.id, delta } as never);
+      };
+      const onOutput = (rawChunk: string) => {
+        const clean = this.vault.redact(rawChunk);
+        if (!clean) return;
+        const live = this.liveStreams.get(run.id) ?? { text: '', thinking: '', status: 'running' };
+        const prevOutputs = live.toolOutputs ?? {};
+        live.toolOutputs = { ...prevOutputs, [call.id]: ((prevOutputs[call.id] ?? '') + clean).slice(-32_000) };
+        this.liveStreams.set(run.id, live);
+        if (!outputEmitted) {
+          outputEmitted = true;
+          this.bus.publish({ type: 'tool_output', runId: run.id, stepId: step.id, toolCallId: call.id, delta: clean.slice(-32_000) } as never);
+          return;
+        }
+        pendingOutput = (pendingOutput + clean).slice(-32_000);
+        if (!outputTimer) {
+          outputTimer = setTimeout(flushToolOutput, 200);
+          outputTimer.unref?.();
+        }
+      };
+      const clearToolOutput = () => {
+        if (outputTimer) { clearTimeout(outputTimer); outputTimer = null; }
+        pendingOutput = '';
+        const live = this.liveStreams.get(run.id);
+        if (live?.toolOutputs && call.id in live.toolOutputs) {
+          const rest = { ...live.toolOutputs };
+          delete rest[call.id];
+          live.toolOutputs = rest;
+        }
+      };
       try {
-        const output = this.vault.redact(clampText(await tool.execute(args, { ...this.contextFor(run, signal), toolCallId: call.id }), 200_000));
+        const output = this.vault.redact(clampText(await tool.execute(args, { ...this.contextFor(run, signal), toolCallId: call.id, onOutput }), 200_000));
         const afterOk = this.store.getRun(run.id);
         if (afterOk?.cursor.failStreak) this.store.updateRun(run.id, { cursor: { ...afterOk.cursor, failStreak: undefined } });
         let planNote = '';
@@ -2079,6 +2117,8 @@ export class Engine {
         if (run.cursor.helperId) {
           this.autonomy.noteProgress(run.cursor.helperId, { tool: call.name, summary: `${stepSummary}: ${message.slice(0, 60)}`, status: 'failed', at: now() });
         }
+      } finally {
+        clearToolOutput();
       }
       const afterCall = this.store.getRun(run.id);
       if (call.name === 'plan' && Array.isArray(args.items) && args.items.length && (afterCall?.cursor.stage ?? run.cursor.stage) === 'plan' && !afterCall?.cursor.enteredPlanViaTool) handoff = true;

@@ -1355,6 +1355,7 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
       phase: live?.phase ?? run.cursor.workPhase ?? '',
       startedAt: live?.startedAt ?? run.startedAt,
       prefill: live?.prefill ?? null,
+      toolOutputs: live?.toolOutputs ?? {},
     });
     const off = bus.subscribeRun(id, send);
     const beat = setInterval(() => reply.raw.write(': ping\n\n'), 15000);

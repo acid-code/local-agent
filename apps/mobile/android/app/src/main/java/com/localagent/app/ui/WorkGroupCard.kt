@@ -11,11 +11,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
@@ -44,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -68,6 +72,7 @@ fun WorkGroupCard(
     livePhase: String? = null,
     liveStatusDetail: String? = null,
     livePrefill: PrefillSnapshot? = null,
+    liveToolOutputs: Map<String, String> = emptyMap(),
     diffs: List<String> = emptyList(),
     approvals: List<ApprovalItem> = emptyList(),
     focusApprovalId: String? = null,
@@ -189,7 +194,7 @@ fun WorkGroupCard(
                         }
                         is WorkSteps.Row.Thought -> ThoughtRow(row)
                         is WorkSteps.Row.Step -> {
-                            StepRow(row)
+                            StepRow(row, liveOutput = row.callId?.let { liveToolOutputs[it] })
                             val approval = stepApprovals[row.id]
                             if (approval != null) {
                                 Box(Modifier.padding(start = 22.dp, top = 6.dp, bottom = 8.dp)) {
@@ -305,10 +310,23 @@ private fun LiveThoughtRow(text: String) {
 }
 
 @Composable
-private fun StepRow(step: WorkSteps.Row.Step) {
+private fun StepRow(step: WorkSteps.Row.Step, liveOutput: String? = null) {
     var open by remember(step.id) { mutableStateOf(false) }
     val icon = stepIcon(step.icon)
     val argsText = step.args?.let { org.json.JSONObject(it).toString(2) }.orEmpty()
+    val effectiveOutput = step.output.ifBlank { liveOutput.orEmpty() }
+    val isLiveCmd = step.pending && step.icon == WorkSteps.Icon.Command
+    val shownOutput = if (step.icon == WorkSteps.Icon.Command) {
+        if (effectiveOutput.length > 8000) "…\n" + effectiveOutput.takeLast(8000) else effectiveOutput
+    } else {
+        if (effectiveOutput.length > 6000) effectiveOutput.take(6000) + "\n…" else effectiveOutput
+    }
+    val termScroll = rememberScrollState()
+    LaunchedEffect(open, shownOutput.length) {
+        if (open && step.icon == WorkSteps.Icon.Command && termScroll.maxValue > 0) {
+            termScroll.scrollTo(termScroll.maxValue)
+        }
+    }
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier
@@ -354,6 +372,19 @@ private fun StepRow(step: WorkSteps.Row.Step) {
                 }
             }
             Spacer(Modifier.weight(1f))
+            if (isLiveCmd) {
+                Surface(
+                    color = AccentMint.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Text(
+                        "LIVE",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                        color = AccentMint,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
+            }
             val time = if (step.pending) "running…" else WorkSteps.formatDuration(step.durationMs)
             if (time.isNotBlank()) {
                 Text(time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -373,13 +404,34 @@ private fun StepRow(step: WorkSteps.Row.Step) {
                     Text("Input", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(argsText.take(4000), style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp))
                 }
-                if (step.output.isNotBlank()) {
-                    val label = if (step.icon == WorkSteps.Icon.Edit && Regex("^[-+@]", RegexOption.MULTILINE).containsMatchIn(step.output)) "Diff" else "Output"
+                if (shownOutput.isNotBlank() || isLiveCmd) {
+                    val label = when {
+                        step.icon == WorkSteps.Icon.Edit && Regex("^[-+@]", RegexOption.MULTILINE).containsMatchIn(shownOutput) -> "Diff"
+                        isLiveCmd -> "Terminal (live)"
+                        else -> "Output"
+                    }
                     Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    val shown = if (step.output.length > 6000) step.output.take(6000) + "\n…" else step.output
-                    Text(shown, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp))
+                    if (step.icon == WorkSteps.Icon.Command) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF0A0C10))
+                                .verticalScroll(termScroll)
+                                .padding(8.dp),
+                        ) {
+                            Text(
+                                shownOutput.ifBlank { "Running — waiting for output…" },
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp),
+                                color = Color(0xFFE6EBF3),
+                            )
+                        }
+                    } else {
+                        Text(shownOutput, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp))
+                    }
                 }
-                if (argsText.isBlank() && step.output.isBlank()) {
+                if (argsText.isBlank() && shownOutput.isBlank() && !isLiveCmd) {
                     Text("No details were recorded for this step.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

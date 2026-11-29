@@ -17,7 +17,8 @@ export interface ShellTailEntry {
   persona: string;
   command: string;
   output: string;
-  code: number;
+  code: number | null;
+  status?: 'running' | 'completed' | 'failed';
   at: string;
 }
 
@@ -147,6 +148,7 @@ export class ComputerControl {
   private takenOverAt: string | null = null;
   private loginPause: { info: LoginPauseInfo; resolve: () => void } | null = null;
   private readonly tail: ShellTailEntry[] = [];
+  private readonly shellFlush = new Map<string, { pending: string; timer: ReturnType<typeof setTimeout> | null }>();
   private readonly browseLog: BrowseStepEntry[] = [];
   private hydratedBrowse = false;
   private lastScreen: {
@@ -219,11 +221,77 @@ export class ComputerControl {
   }
 
   recordShell(entry: Omit<ShellTailEntry, 'id' | 'at'>) {
-    const row: ShellTailEntry = { id: nid('sh'), at: now(), ...entry, output: entry.output.slice(0, 4000) };
+    const status = entry.status ?? (entry.code == null ? 'running' : entry.code === 0 ? 'completed' : 'failed');
+    const row: ShellTailEntry = { id: nid('sh'), at: now(), ...entry, status, output: entry.output.slice(-8000) };
     this.tail.push(row);
     if (this.tail.length > 100) this.tail.splice(0, this.tail.length - 100);
     this.bus.publish({ type: 'computer_shell_tail', entry: row } as never);
     return row;
+  }
+
+  startShell(input: { runId: string | null; persona: string; command: string }): string {
+    const row: ShellTailEntry = {
+      id: nid('sh'),
+      runId: input.runId,
+      persona: input.persona,
+      command: input.command,
+      output: '',
+      code: null,
+      status: 'running',
+      at: now(),
+    };
+    this.tail.push(row);
+    if (this.tail.length > 100) this.tail.splice(0, this.tail.length - 100);
+    this.bus.publish({ type: 'computer_shell_tail', entry: row } as never);
+    return row.id;
+  }
+
+  appendShellOutput(id: string, chunk: string) {
+    if (!chunk) return;
+    const row = this.tail.find((item) => item.id === id);
+    if (!row) return;
+    row.output = (row.output + chunk).slice(-8000);
+    row.at = now();
+    let state = this.shellFlush.get(id);
+    if (!state) {
+      state = { pending: '', timer: null };
+      this.shellFlush.set(id, state);
+      // Emit the first chunk right away; throttle subsequent chunks to ~200ms batches.
+      this.bus.publish({ type: 'computer_shell_chunk', id, chunk: chunk.slice(-8000), at: row.at } as never);
+      state.timer = setTimeout(() => this.flushShellChunk(id), 200);
+      state.timer.unref?.();
+      return;
+    }
+    state.pending = (state.pending + chunk).slice(-8000);
+    if (!state.timer) {
+      state.timer = setTimeout(() => this.flushShellChunk(id), 200);
+      state.timer.unref?.();
+    }
+  }
+
+  private flushShellChunk(id: string) {
+    const state = this.shellFlush.get(id);
+    if (!state) return;
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+    if (!state.pending) return;
+    const delta = state.pending;
+    state.pending = '';
+    this.bus.publish({ type: 'computer_shell_chunk', id, chunk: delta, at: now() } as never);
+  }
+
+  finishShell(id: string, result: { output: string; code: number }) {
+    const state = this.shellFlush.get(id);
+    if (state) {
+      if (state.timer) clearTimeout(state.timer);
+      this.shellFlush.delete(id);
+    }
+    const row = this.tail.find((item) => item.id === id);
+    if (!row) return;
+    row.output = result.output.slice(-8000);
+    row.code = result.code;
+    row.status = result.code === 0 ? 'completed' : 'failed';
+    row.at = now();
+    this.bus.publish({ type: 'computer_shell_tail', entry: row } as never);
   }
 
   shellTail(runId?: string): ShellTailEntry[] {

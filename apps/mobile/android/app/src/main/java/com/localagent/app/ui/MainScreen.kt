@@ -282,8 +282,8 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (visibleMessages.isEmpty() && !state.isStreaming) {
                     item { EmptyWelcomeCard(persona = state.activePersona, onPickPrompt = { vm.setDraft(it) }) }
@@ -310,6 +310,7 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
                                 livePhase = if (live) state.livePhase.takeIf { it.isNotBlank() } else null,
                                 liveStatusDetail = if (live) state.statusDetail.takeIf { it.isNotBlank() } else null,
                                 livePrefill = if (live) state.livePrefill else null,
+                                liveToolOutputs = if (live) state.liveToolOutputs else emptyMap(),
                                 diffs = if (live || item.group.id == lastWork?.id) state.edits.map { it.diff } else emptyList(),
                                 approvals = if (live) state.approvals else emptyList(),
                                 focusApprovalId = state.focusApprovalId,

@@ -50,6 +50,7 @@ data class AppUiState(
     val wait: WaitState? = null,
     val streamingText: String = "",
     val streamingThinking: String = "",
+    val liveToolOutputs: Map<String, String> = emptyMap(),
     val runError: String? = null,
     val approvals: List<ApprovalItem> = emptyList(),
     /** Every pending approval of this account, across chats (the Approvals tab and its badge). */
@@ -366,6 +367,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             wait = detail.live?.takeIf { l -> l.status == "waiting" }?.let { l -> WaitState.of(l.detail, l.waitInfo) },
                             streamingText = detail.live?.text ?: "",
                             streamingThinking = detail.live?.thinking ?: "",
+                            liveToolOutputs = emptyMap(),
                             runError = null,
                             approvals = it.pendingApprovals.filter { a -> a.sessionId == detail.session.id || a.runId == detail.activeRunId },
                         )
@@ -447,6 +449,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun parseToolOutputs(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.optString(k, "")
+            if (k.isNotBlank() && v.isNotEmpty()) out[k] = v.takeLast(16_000)
+        }
+        return out
+    }
+
+    private fun appendToolOutput(current: Map<String, String>, callId: String, delta: String): Map<String, String> {
+        if (callId.isBlank() || delta.isEmpty()) return current
+        val next = LinkedHashMap(current)
+        next[callId] = ((next[callId] ?: "") + delta).takeLast(16_000)
+        return next
+    }
+
     private fun attachStream(runId: String) {
         closeStream()
         val gen = ++runStreamGen
@@ -468,6 +489,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         val effectiveStatus = if (status == "running" && detail.contains("Waiting for memory", true)) "waiting" else status
                         val stepsArr = json.optJSONArray("steps")
                         val parsedSteps = if (stepsArr != null) List(stepsArr.length()) { i -> client.parseStep(stepsArr.getJSONObject(i)) } else null
+                        val snapOutputs = parseToolOutputs(json.optJSONObject("toolOutputs"))
                         _ui.update { s ->
                             s.copy(
                                 runStatus = effectiveStatus,
@@ -478,6 +500,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 livePrefill = if (status in setOf("completed", "failed", "stopped", "interrupted")) null else snapPrefill,
                                 streamingText = json.optString("streaming", "").ifBlank { s.streamingText },
                                 streamingThinking = json.optString("thinking", "").ifBlank { s.streamingThinking },
+                                liveToolOutputs = snapOutputs,
                                 steps = parsedSteps ?: s.steps,
                                 runError = if (status == "failed") runObj?.optString("error", "Run failed") else s.runError,
                             )
@@ -510,13 +533,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         val chunk = json.optString("text", "")
                         if (chunk.isNotEmpty()) _ui.update { it.copy(streamingThinking = it.streamingThinking + chunk, livePrefill = null) }
                     }
+                    "tool_output" -> {
+                        val callId = json.optString("toolCallId", "")
+                        val delta = json.optString("delta", "")
+                        if (callId.isNotBlank() && delta.isNotEmpty()) {
+                            _ui.update { it.copy(liveToolOutputs = appendToolOutput(it.liveToolOutputs, callId, delta)) }
+                        }
+                    }
                     "message" -> {
                         val msg = json.optJSONObject("message")?.let(client::parseMessage) ?: return@streamRun
                         _ui.update { s ->
+                            val nextOutputs = if (msg.role == "tool" && !msg.toolCallId.isNullOrBlank()) s.liveToolOutputs - msg.toolCallId else s.liveToolOutputs
                             s.copy(
                                 messages = s.messages.filterNot { it.id == msg.id || it.id.startsWith("local_") } + msg,
                                 streamingText = "",
                                 streamingThinking = "",
+                                liveToolOutputs = nextOutputs,
                             )
                         }
                         if (msg.role == "assistant" && msg.content.isNotBlank()) {
@@ -563,6 +595,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 livePhase = "",
                                 runStartedAt = null,
                                 livePrefill = null,
+                                liveToolOutputs = emptyMap(),
                                 runError = if (finalStatus == "failed") runObj?.optString("error", "Failed") else it.runError,
                             )
                         }
@@ -654,6 +687,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val runId = json.optString("runId").takeIf { it.isNotBlank() }
         if (type == "prefill" && runId != null && runId == _ui.value.activeRunId) {
             _ui.update { it.copy(livePrefill = client.parsePrefill(json.optJSONObject("prefill"))) }
+            return
+        }
+        if (type == "tool_output" && runId != null && runId == _ui.value.activeRunId) {
+            val callId = json.optString("toolCallId", "")
+            val delta = json.optString("delta", "")
+            if (callId.isNotBlank() && delta.isNotEmpty()) {
+                _ui.update { it.copy(liveToolOutputs = appendToolOutput(it.liveToolOutputs, callId, delta)) }
+            }
             return
         }
         when (val action = LiveSync.action(type, runId, json.optString("status").takeIf { it.isNotBlank() }, msgObj != null, _ui.value.activeRunId)) {

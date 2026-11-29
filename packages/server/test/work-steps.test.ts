@@ -24,10 +24,10 @@ describe('work steps', () => {
     expect(group.durationMs).toBe(64_000);
     expect(group.runIds).toEqual(['r1']);
     const steps = group.rows.filter((row) => row.type === 'step');
-    expect(steps.map((s) => s.type === 'step' && `${s.verb}|${s.target}|${s.files.join(',')}|${s.durationMs}|${s.failed}`)).toEqual([
-      'Read|Chat.tsx|packages/web/src/pages/Chat.tsx|2000|false',
-      'Edited|a.ts|src/a.ts|1000|false',
-      'Ran|npm test||61000|true',
+    expect(steps.map((s) => s.type === 'step' && `${s.callId}|${s.verb}|${s.target}|${s.files.join(',')}|${s.durationMs}|${s.failed}`)).toEqual([
+      'c1|Read|Chat.tsx|packages/web/src/pages/Chat.tsx|2000|false',
+      'c2|Edited|a.ts|src/a.ts|1000|false',
+      'c3|Ran|npm test||61000|true',
     ]);
   });
 

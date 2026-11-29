@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import { PassThrough } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import Docker from 'dockerode';
 
 export function inDockerContainer(): boolean {
@@ -366,7 +367,13 @@ export class DockerCtl {
   }
 
   /** docker exec into a running container; returns combined output and the exit code (124 with partial output on timeout). */
-  async exec(name: string, cmd: string[], workingDir: string, timeoutMs = 5 * 60_000): Promise<{ output: string; code: number }> {
+  async exec(
+    name: string,
+    cmd: string[],
+    workingDir: string,
+    timeoutMs = 5 * 60_000,
+    opts?: { onOutput?: (chunk: string) => void },
+  ): Promise<{ output: string; code: number }> {
     const container = this.api().getContainer(name);
     const timeoutSecs = timeoutMs > 0 && Number.isFinite(timeoutMs) ? Math.max(1, Math.ceil(timeoutMs / 1000)) : 0;
     const wrappedCmd = timeoutSecs > 0
@@ -376,13 +383,26 @@ export class DockerCtl {
     const startedAt = Date.now();
     const stream = await exec.start({ hijack: true, stdin: false });
     const chunks: Buffer[] = [];
+    const demuxer = opts?.onOutput ? new StreamDemuxer() : null;
     let size = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const hostTimeoutMs = timeoutSecs > 0 ? timeoutMs + Math.min(7_000, Math.max(1_000, timeoutMs)) : timeoutMs;
     const finished = await Promise.race([
       new Promise<boolean>((resolve, reject) => {
-        stream.on('data', (chunk: Buffer) => { if (size < 256_000) { chunks.push(chunk); size += chunk.length; } });
-        stream.on('end', () => resolve(true));
+        stream.on('data', (chunk: Buffer) => {
+          if (size < 256_000) { chunks.push(chunk); size += chunk.length; }
+          if (demuxer) {
+            const text = demuxer.push(chunk);
+            if (text) opts?.onOutput?.(text);
+          }
+        });
+        stream.on('end', () => {
+          if (demuxer) {
+            const tail = demuxer.flush();
+            if (tail) opts?.onOutput?.(tail);
+          }
+          resolve(true);
+        });
         stream.on('error', reject);
       }),
       new Promise<boolean>((resolve) => {
@@ -495,6 +515,41 @@ export function commandOnPath(command: string): Promise<boolean> {
     child.on('close', (code) => resolve(code === 0));
     child.on('error', () => resolve(false));
   });
+}
+
+/** Stateful Docker multiplexed stdout/stderr frame demuxer with raw-stream fallback. */
+export class StreamDemuxer {
+  private buf: Buffer = Buffer.alloc(0);
+  private rawMode = false;
+  private readonly decoder = new StringDecoder('utf8');
+
+  push(chunk: Buffer): string {
+    if (!chunk.length) return '';
+    if (this.rawMode) return this.decoder.write(chunk);
+    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
+    const out: string[] = [];
+    while (this.buf.length > 0) {
+      const stream = this.buf[0];
+      if (stream !== 1 && stream !== 2) {
+        this.rawMode = true;
+        out.push(this.decoder.write(this.buf));
+        this.buf = Buffer.alloc(0);
+        break;
+      }
+      if (this.buf.length < 8) break;
+      const size = this.buf.readUInt32BE(4);
+      if (this.buf.length < 8 + size) break;
+      if (size > 0) out.push(this.decoder.write(this.buf.subarray(8, 8 + size)));
+      this.buf = this.buf.subarray(8 + size);
+    }
+    return out.join('');
+  }
+
+  flush(): string {
+    const rest = this.buf.length ? this.decoder.write(this.buf) : '';
+    this.buf = Buffer.alloc(0);
+    return rest + this.decoder.end();
+  }
 }
 
 export function demux(buffer: Buffer): string {

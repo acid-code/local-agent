@@ -10,7 +10,8 @@ interface ShellTailEntry {
   persona: string;
   command: string;
   output: string;
-  code: number;
+  code: number | null;
+  status?: 'running' | 'completed' | 'failed';
   at: string;
 }
 
@@ -133,8 +134,37 @@ export function Computer() {
         persona?: string | null;
         runId?: string | null;
         at?: string;
+        id?: string;
+        chunk?: string;
+        entry?: ShellTailEntry;
       }>).detail;
       if (!detail?.type) return;
+      if (detail.type === 'computer_shell_tail' && detail.entry) {
+        const incoming = detail.entry;
+        setState((prev) => {
+          if (!prev) return prev;
+          const idx = prev.shellTail.findIndex((item) => item.id === incoming.id);
+          const next = idx >= 0
+            ? prev.shellTail.map((item, i) => (i === idx ? incoming : item))
+            : [...prev.shellTail, incoming].slice(-100);
+          return { ...prev, shellTail: next };
+        });
+        return;
+      }
+      if (detail.type === 'computer_shell_chunk' && detail.id && typeof detail.chunk === 'string') {
+        const chunk = detail.chunk;
+        const at = detail.at || new Date().toISOString();
+        setState((prev) => {
+          if (!prev) return prev;
+          const idx = prev.shellTail.findIndex((item) => item.id === detail.id);
+          if (idx < 0) return prev;
+          const next = prev.shellTail.map((item, i) => (
+            i === idx ? { ...item, output: (item.output + chunk).slice(-8000), at } : item
+          ));
+          return { ...prev, shellTail: next };
+        });
+        return;
+      }
       if (detail.type === 'computer_browser_frame') {
         setFrameTick((v) => v + 1);
         setState((prev) => prev ? {
@@ -383,17 +413,25 @@ export function Computer() {
               <p className="faint">{t('No recent shell commands yet.')}</p>
             ) : (
               <ul className="shell-tail-list">
-                {entries.map((entry) => (
-                  <li key={entry.id} className="shell-tail-item">
-                    <div className="shell-tail-head">
-                      <strong>{entry.persona}</strong>
-                      <code className="mono" dir="ltr">$ {entry.command}</code>
-                      <span className={`pill small${entry.code === 0 ? '' : ' bad'}`}>exit {entry.code}</span>
-                      <span className="faint">{fmt.ago(entry.at)}</span>
-                    </div>
-                    {entry.output && <pre className="mono shell-tail-out" dir="ltr">{entry.output.slice(0, 1000)}</pre>}
-                  </li>
-                ))}
+                {entries.map((entry) => {
+                  const isRunning = entry.status === 'running' || entry.code == null;
+                  const outText = entry.output.length > 4000 ? `…\n${entry.output.slice(-4000)}` : entry.output;
+                  return (
+                    <li key={entry.id} className="shell-tail-item">
+                      <div className="shell-tail-head">
+                        <strong>{entry.persona}</strong>
+                        <code className="mono" dir="ltr">$ {entry.command}</code>
+                        <span className={`pill small${isRunning ? ' on' : entry.code === 0 ? '' : ' bad'}`}>
+                          {isRunning ? t('Running') : `exit ${entry.code}`}
+                        </span>
+                        <span className="faint">{fmt.ago(entry.at)}</span>
+                      </div>
+                      {(outText || isRunning) && (
+                        <pre className="mono shell-tail-out" dir="ltr">{outText || 'Running — waiting for output…'}</pre>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

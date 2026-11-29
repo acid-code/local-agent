@@ -20,6 +20,7 @@ export type StepIcon = 'edit' | 'read' | 'think' | 'command' | 'search' | 'web' 
 export interface WorkStep {
   type: 'step';
   id: string;
+  callId?: string;
   icon: StepIcon;
   verb: string;
   target: string;
@@ -143,7 +144,7 @@ function buildGroup(msgs: WorkMessage[]): WorkGroup {
         const output = result?.content ?? '';
         const why = clip(str(args?.why) || str(args?.summary), 100) || undefined;
         rows.push({
-          type: 'step', id: `${m.id}:${call.id ?? i}`, ...d, why, args,
+          type: 'step', id: `${m.id}:${call.id ?? i}`, callId: call.id, ...d, why, args,
           durationMs: Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : null,
           output, pending: !result, failed: /^(error|denied|blocked|failed)\b/i.test(output.trim()),
         });
@@ -197,6 +198,7 @@ export function sameRow(a: WorkRow, b: WorkRow): boolean {
   if (a.type !== b.type || a.id !== b.id) return false;
   if (a.type !== 'step' || b.type !== 'step') return (a as WorkThought).text === (b as WorkThought).text;
   return a.pending === b.pending && a.failed === b.failed && a.output === b.output && a.durationMs === b.durationMs
+    && (a.callId ?? '') === (b.callId ?? '')
     && a.verb === b.verb && a.target === b.target && (a.why ?? '') === (b.why ?? '') && a.icon === b.icon && a.files.join('\n') === b.files.join('\n')
     && JSON.stringify(a.args) === JSON.stringify(b.args);
 }
