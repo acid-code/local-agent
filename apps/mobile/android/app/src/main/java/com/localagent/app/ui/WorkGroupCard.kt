@@ -66,6 +66,7 @@ fun WorkGroupCard(
     liveThought: String? = null,
     liveFocus: String? = null,
     livePhase: String? = null,
+    liveStatusDetail: String? = null,
     livePrefill: PrefillSnapshot? = null,
     diffs: List<String> = emptyList(),
     approvals: List<ApprovalItem> = emptyList(),
@@ -78,7 +79,12 @@ fun WorkGroupCard(
     val chevron by animateFloatAsState(if (open) 90f else 0f, label = "work-chevron")
     val activePrefill = if (live && livePrefill != null && !livePrefill.done) livePrefill else null
     val baseTitle = remember(group.stepCount, group.durationMs, live) { WorkSteps.headerTitle(group, live) }
-    val title = if (live && !liveFocus.isNullOrBlank()) liveFocus else baseTitle
+    val title = when {
+        live && !liveFocus.isNullOrBlank() -> liveFocus
+        live && activePrefill != null && group.stepCount == 0 -> "Prefilling"
+        live && !liveStatusDetail.isNullOrBlank() && group.stepCount == 0 -> liveStatusDetail
+        else -> baseTitle
+    }
     val stats = remember(diffs) { if (diffs.isEmpty()) null else WorkSteps.diffStats(diffs) }
     val stepApprovals = remember(group.rows, approvals) {
         val used = mutableSetOf<String>()

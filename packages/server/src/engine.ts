@@ -41,7 +41,7 @@ import { CODING_TOOLS, detectCodingClis, readPlan, replacePlan } from './coding.
 import { formatCitations, searchKnowledge } from './kb.js';
 import { kbSearchTool, loadSkillTool, setFocusTool, toolsFor, type Tool, type ToolContext } from './tools.js';
 import { COMPACT_CODING_TOOLS, CORE_TOOLS, LEAN_MIN_TOOLS, SEED_TOOLS, STABLE_FULL_MENU_MAX, findToolsTool, leanMenuEnabled, rankTools } from './toolsearch.js';
-import { buildNativeToolManifest, enrichToolError, suggestClosestTools, validateAndCoerceToolArgs } from './tool-guidance.js';
+import { buildNativeToolManifest, enrichToolError, shellWorkaroundTip, suggestClosestTools, validateAndCoerceToolArgs } from './tool-guidance.js';
 import { routeToolsWithFastModel } from './tool-router.js';
 import { FENCED_EDIT_HINT, extractFencedEdits } from './fenced-edits.js';
 import { listSkills, runSkillScript, skillCatalog } from './skills.js';
@@ -1913,8 +1913,9 @@ export class Engine {
             }
           }
         }
+        const workaroundTip = call.name === 'shell' ? shellWorkaroundTip(String(args.command || ''), new Set(tools.map((t) => t.name))) : '';
         this.store.updateStep(step.id, { status: 'completed', output, latencyMs: Date.now() - started, endedAt: now() });
-        this.persistTool(run, call, `${output}${loopNote}${planNote}`, 'completed', false);
+        this.persistTool(run, call, `${output}${workaroundTip}${loopNote}${planNote}`, 'completed', false);
         this.bus.publish({ type: 'step', runId: run.id, step: this.store.getStep(step.id) });
         if (run.cursor.helperId) {
           this.autonomy.noteProgress(run.cursor.helperId, { tool: call.name, summary: stepSummary, status: 'completed', at: now() });
@@ -2296,7 +2297,16 @@ export class Engine {
         return `${head}${extraManifest}`;
       })(),
     ].join('');
-    const compactManifest = compactCoding ? buildNativeToolManifest(menuTools, { compactCoding: true }) : '';
+    const menuNames = new Set(menuTools.map((tool) => tool.name));
+    const discoverableForManifest = compactCoding
+      ? offeredTools.filter((tool) => !menuNames.has(tool.name) && tool.name !== 'find_tools')
+      : [];
+    const manifestServers = compactCoding && discoverableForManifest.length
+      ? this.allowedTools(agent, session?.mode, run.cursor.stage, run.cursor.toolSubset, Boolean(run.cursor.helperId), cacheFriendly).servers
+      : undefined;
+    const compactManifest = compactCoding
+      ? buildNativeToolManifest(menuTools, { compactCoding: true, discoverable: discoverableForManifest, servers: manifestServers })
+      : '';
     const routerNote = run.cursor.routerHint ? `\n\nRouter suggestion: ${run.cursor.routerHint}` : '';
     const searchEnabled = toolNames.includes('web_search');
     const searchFirstNote = searchEnabled
@@ -2868,14 +2878,23 @@ export class Engine {
     if (!discoverable.length) return [...base];
     if (run && run.cursor.extraTools === undefined) {
       const prev = stablePrefix
-        ? this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.agentId === agent.id && r.cursor.extraTools !== undefined)
+        ? this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.parentRunId === run.parentRunId && r.agentId === agent.id && r.cursor.extraTools !== undefined)
         : undefined;
       if (prev?.cursor.extraTools) {
         const inherited = prev.cursor.extraTools.filter((name) => discoverable.some((tool) => tool.name === name));
-        run.cursor.extraTools = inherited;
+        const msgs = this.store.listMessages(run.sessionId);
+        const user = run.cursor.userMessageId ? msgs.find((m) => m.id === run.cursor.userMessageId) : undefined;
+        const freshSeeds = user?.content.trim()
+          ? rankTools(discoverable.filter((t) => !inherited.includes(t.name)), user.content.slice(0, 2000), servers)
+              .filter((row) => row.score >= 3)
+              .slice(0, SEED_TOOLS)
+              .map((row) => row.tool.name)
+          : [];
+        const merged = [...inherited, ...freshSeeds].slice(0, SEED_TOOLS + 6);
+        run.cursor.extraTools = merged;
         const stored = this.store.getRun(run.id);
         if (stored && stored.cursor.extraTools === undefined) {
-          this.store.updateRun(run.id, { cursor: { ...stored.cursor, extraTools: inherited } });
+          this.store.updateRun(run.id, { cursor: { ...stored.cursor, extraTools: merged } });
         }
       } else {
         this.seedTools(run, discoverable, servers);
@@ -2923,38 +2942,59 @@ export class Engine {
     const baseNames = new Set(permitted.filter((tool) => core.has(tool.name)).map((tool) => tool.name));
     const discoverable = permitted.filter((tool) => !baseNames.has(tool.name)).sort((a, b) => a.name.localeCompare(b.name));
     if (!discoverable.length) return;
-    if (cacheFriendly) {
-      const prev = this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.agentId === agent.id && r.cursor.extraTools !== undefined);
-      if (prev?.cursor.extraTools) return;
-    }
+    const prevExtra = cacheFriendly
+      ? this.store.listSessionRuns(run.sessionId, 8).find((r) => r.id !== run.id && r.parentRunId === run.parentRunId && r.agentId === agent.id && r.cursor.extraTools !== undefined)
+      : undefined;
+    const inherited = prevExtra?.cursor.extraTools
+      ? prevExtra.cursor.extraTools.filter((name) => discoverable.some((tool) => tool.name === name))
+      : [];
+    const candidateDiscoverable = inherited.length
+      ? discoverable.filter((tool) => !inherited.includes(tool.name))
+      : discoverable;
 
     const msgs = this.store.listMessages(run.sessionId);
     const user = run.cursor.userMessageId ? msgs.find((m) => m.id === run.cursor.userMessageId) : undefined;
     const prevUser = [...msgs].reverse().find((m) => m.role === 'user' && m.id !== user?.id && m.content.trim());
-    const request = [
-      user?.content?.slice(0, 1200) || '',
-      session?.title && session.title !== 'New chat' ? session.title : '',
-      prevUser?.content?.slice(0, 400) || '',
-    ].filter(Boolean).join('\n');
-    if (!request.trim()) return;
+    const request = inherited.length
+      ? (user?.content?.slice(0, 1200) || '')
+      : [
+          user?.content?.slice(0, 1200) || '',
+          session?.title && session.title !== 'New chat' ? session.title : '',
+          prevUser?.content?.slice(0, 400) || '',
+        ].filter(Boolean).join('\n');
+    if (!request.trim()) {
+      if (inherited.length) {
+        run.cursor.extraTools = inherited;
+        const stored = this.store.getRun(run.id);
+        if (stored && stored.cursor.extraTools === undefined) {
+          this.store.updateRun(run.id, { cursor: { ...stored.cursor, extraTools: inherited } });
+        }
+      }
+      return;
+    }
 
     const workspaces = chatWorkspacePaths(this.store, run.sessionId, session?.ownerId || OWNER_ID).map((w) => w.label);
     const skills = permitted.some((t) => t.name === 'load_skill')
       ? listSkills(this.store, agent.id).filter((s) => s.enabled)
       : [];
 
-    const pick = await routeToolsWithFastModel({
-      provider: this.provider(router),
-      modelApiName: router.apiName,
-      request,
-      workspaces,
-      discoverable,
-      skills,
-    });
-    const keywordSeeds = rankTools(discoverable, request.slice(0, 2000), servers)
+    const pick = candidateDiscoverable.length || (!inherited.length && skills.length)
+      ? await routeToolsWithFastModel({
+          provider: this.provider(router),
+          modelApiName: router.apiName,
+          request,
+          workspaces,
+          discoverable: candidateDiscoverable,
+          skills,
+        })
+      : null;
+    const keywordSeeds = rankTools(candidateDiscoverable, request.slice(0, 2000), servers)
       .filter((row) => row.score >= 3)
       .map((row) => row.tool.name);
-    const merged = [...new Set([...(pick?.tools ?? []), ...keywordSeeds])].slice(0, SEED_TOOLS);
+    const newlyPicked = [...new Set([...(pick?.tools ?? []), ...keywordSeeds])].filter((name) => !inherited.includes(name)).slice(0, SEED_TOOLS);
+    const merged = inherited.length
+      ? [...inherited, ...newlyPicked].slice(0, SEED_TOOLS + 6)
+      : newlyPicked;
     const skillText = pick?.skills.length ? `Relevant skills: ${pick.skills.map((s) => `load_skill("${s}")`).join(', ')}.` : '';
     const routerHint = [pick?.hint || '', skillText].filter(Boolean).join(' ').trim() || undefined;
 

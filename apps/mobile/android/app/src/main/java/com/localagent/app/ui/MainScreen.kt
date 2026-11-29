@@ -254,7 +254,14 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
             }
             val workItems = remember(visibleMessages) { WorkSteps.group(visibleMessages) }
             val lastWork = (workItems.lastOrNull() as? WorkSteps.Item.Work)?.group
-            val liveWork = state.isStreaming && (lastWork != null || visibleMessages.lastOrNull()?.role == "user" || visibleMessages.isEmpty())
+            val liveWork = state.isStreaming && (
+                lastWork != null
+                    || visibleMessages.lastOrNull()?.role == "user"
+                    || visibleMessages.isEmpty()
+                    || state.livePrefill != null
+                    || state.statusDetail.isNotBlank()
+                    || state.liveFocus.isNotBlank()
+                )
             val inlinedApprovalIds = remember(lastWork, state.approvals, liveWork) {
                 if (!liveWork || lastWork == null) emptySet()
                 else {
@@ -301,6 +308,7 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
                                 liveThought = if (live) state.streamingThinking.takeIf { it.isNotBlank() } else null,
                                 liveFocus = if (live) state.liveFocus.takeIf { it.isNotBlank() } else null,
                                 livePhase = if (live) state.livePhase.takeIf { it.isNotBlank() } else null,
+                                liveStatusDetail = if (live) state.statusDetail.takeIf { it.isNotBlank() } else null,
                                 livePrefill = if (live) state.livePrefill else null,
                                 diffs = if (live || item.group.id == lastWork?.id) state.edits.map { it.diff } else emptyList(),
                                 approvals = if (live) state.approvals else emptyList(),
@@ -319,6 +327,7 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
                             liveThought = state.streamingThinking.takeIf { it.isNotBlank() },
                             liveFocus = state.liveFocus.takeIf { it.isNotBlank() },
                             livePhase = state.livePhase.takeIf { it.isNotBlank() },
+                            liveStatusDetail = state.statusDetail.takeIf { it.isNotBlank() },
                             livePrefill = state.livePrefill,
                             approvals = state.approvals,
                             focusApprovalId = state.focusApprovalId,

@@ -497,6 +497,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             if (parsed.status == "completed" && parsed.name in setOf("plan", "tasks", "enter_plan_mode", "exit_plan_mode")) {
                                 refreshPlan()
                             }
+                            if (parsed.status == "completed" && parsed.name in setOf("write_file", "apply_patch", "create_file")) {
+                                refreshEdits()
+                            }
                         }
                     }
                     "token" -> {
@@ -848,6 +851,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { client.getSession(sid).plan }
                 .onSuccess { p -> _ui.update { it.copy(plan = p) } }
+        }
+    }
+
+    private fun refreshEdits() {
+        val sid = _ui.value.currentSession?.id ?: return
+        viewModelScope.launch {
+            runCatching { client.listEdits(sid) }
+                .onSuccess { list -> _ui.update { it.copy(edits = list) } }
         }
     }
 

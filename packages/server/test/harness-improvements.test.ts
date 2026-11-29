@@ -251,8 +251,8 @@ describe('OpenCode automatic post-edit diagnostics', () => {
 
 describe('Pi/Cline compact coding prompt mode', () => {
   it('keeps COMPACT_CODING_TOOLS lean and cuts local coding prompt/menu bloat unless turned off', async () => {
-    expect(COMPACT_CODING_TOOLS.length).toBeLessThanOrEqual(20);
-    expect(COMPACT_CODING_TOOLS).toEqual(expect.arrayContaining(['share_file', 'web_search', 'web_fetch', 'browse']));
+    expect(COMPACT_CODING_TOOLS.length).toBeLessThanOrEqual(22);
+    expect(COMPACT_CODING_TOOLS).toEqual(expect.arrayContaining(['share_file', 'web_search', 'web_fetch', 'browse', 'repo_memory', 'repo_search']));
 
     const built = await setupCoder();
     try {
@@ -303,6 +303,45 @@ describe('Pi/Cline compact coding prompt mode', () => {
       expect(fullReq.system).toContain('make_slides (real designed .pptx decks');
       expect(fullReq.system.length).toBeGreaterThan(compactReq.system.length);
     } finally {
+      await built.app.close();
+    }
+  });
+
+  it('preserves extraTools on ordinary follow-up turns but unlocks newly requested tools in compact coding chats', async () => {
+    const built = await setupCoder();
+    (built.engine as unknown as { cacheFriendly: () => boolean }).cacheFriendly = () => true;
+    process.env.LA_COMPACT_CODING = '1';
+    try {
+      built.provider.steps = [{ text: 'Repo checked.' }, { text: 'Package checked.' }, { text: 'Slides ready.' }];
+      const r1 = await built.engine.startTurn({
+        sessionId: built.session.id,
+        agentId: built.agent.id,
+        content: 'Inspect the repository structure',
+        wait: true,
+      });
+      const r2 = await built.engine.startTurn({
+        sessionId: built.session.id,
+        agentId: built.agent.id,
+        content: 'Check package.json versions',
+        wait: true,
+      });
+      const r3 = await built.engine.startTurn({
+        sessionId: built.session.id,
+        agentId: built.agent.id,
+        content: 'Build a presentation slides deck for the overview',
+        wait: true,
+      });
+
+      const extras1 = built.store.getRun(r1.id)!.cursor.extraTools ?? [];
+      const extras2 = built.store.getRun(r2.id)!.cursor.extraTools ?? [];
+      const extras3 = built.store.getRun(r3.id)!.cursor.extraTools ?? [];
+      expect(extras1).not.toContain('make_slides');
+      expect(extras2).toEqual(extras1);
+      expect(extras3).toContain('make_slides');
+      for (const toolName of extras1) expect(extras3).toContain(toolName);
+      expect(built.provider.requests[2]!.toolNames).toContain('make_slides');
+    } finally {
+      delete process.env.LA_COMPACT_CODING;
       await built.app.close();
     }
   });

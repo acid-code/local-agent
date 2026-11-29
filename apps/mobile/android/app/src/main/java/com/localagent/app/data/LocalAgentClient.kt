@@ -279,6 +279,12 @@ class LocalAgentClient(context: Context) {
         runCatching { requestJson("POST", "/api/memory/recheck") }
     }
 
+    suspend fun listEdits(sessionId: String): List<EditDiff> {
+        val json = requestJson("GET", "/api/sessions/$sessionId/edits")
+        val arr = json.optJSONArray("edits") ?: JSONArray()
+        return List(arr.length()) { i -> AgentJson.editDiff(arr.getJSONObject(i)) }
+    }
+
     suspend fun revertEdit(editId: String) {
         requestJson("POST", "/api/edits/$editId/revert", JSONObject())
     }

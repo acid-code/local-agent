@@ -11,6 +11,7 @@ import {
   buildNativeToolManifest,
   enrichToolError,
   rewriteSandboxCommand,
+  shellWorkaroundTip,
   suggestClosestTools,
   validateAndCoerceToolArgs,
 } from '../src/tool-guidance.js';
@@ -151,10 +152,20 @@ describe('tool invocation & awareness hardening', () => {
     expect(fullManifest).toContain('future_custom_tool(target)');
     expect(fullManifest).not.toContain('read_file');
 
-    const compactManifest = buildNativeToolManifest(catalog, { compactCoding: true });
+    const compactManifest = buildNativeToolManifest(catalog, {
+      compactCoding: true,
+      discoverable: [makeTool('make_slides', 'Build slides deck', {}, [])],
+      servers: new Map([['custom_mcp', 'myserver']]),
+    });
     expect(compactManifest).toContain('Native tools active for this turn');
     expect(compactManifest).toContain('repo_memory(action, repo)');
     expect(compactManifest).toContain('future_custom_tool(target)');
+    expect(compactManifest).toContain('Other built-in/MCP tools');
+    expect(compactManifest).toContain('make_slides');
+
+    expect(shellWorkaroundTip('curl -sL "https://html.duckduckgo.com/html/?q=test"', new Set(['web_search', 'shell']))).toContain('web_search');
+    expect(shellWorkaroundTip('curl -fsS http://127.0.0.1:8787/api/health', new Set(['web_search', 'shell']))).toBe('');
+    expect(shellWorkaroundTip('curl -sL "https://www.google.com/search?q=x"', new Set(['shell']))).toBe('');
 
     const shellErr = enrichToolError(makeTool('shell', 'Run command', { command: { type: 'string' } }, ['command']), 'bash: line 1: cd: /data/repos/local-agent: No such file or directory');
     expect(shellErr).toContain('[shell path]');

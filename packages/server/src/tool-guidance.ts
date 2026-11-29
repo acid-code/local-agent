@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { Tool } from './tools.js';
-import { compactSchema, rankTools } from './toolsearch.js';
+import { catalogHint, compactSchema, rankTools } from './toolsearch.js';
 
 const ALIAS_MAP: Record<string, string[]> = {
   repo: ['label', 'project', 'repository', 'repo_label', 'name'],
@@ -147,15 +147,18 @@ export function validateAndCoerceToolArgs(
 
 export function buildNativeToolManifest(
   menuTools: Tool[],
-  opts: { compactCoding: boolean; alreadyDescribed?: Set<string> },
+  opts: { compactCoding: boolean; alreadyDescribed?: Set<string>; discoverable?: Tool[]; servers?: Map<string, string> },
 ): string {
   const skip = opts.compactCoding ? BASIC_PRIMITIVES : FULL_MODE_BASELINE;
   const candidates = menuTools.filter(
     (tool) => !skip.has(tool.name) && !opts.alreadyDescribed?.has(tool.name),
   );
+  const extraHint = opts.compactCoding && opts.discoverable?.length
+    ? `\nOther built-in/MCP tools (call find_tools({ query }) to inspect args, or call directly): ${catalogHint(opts.discoverable, opts.servers ?? new Map(), 600)}`
+    : '';
   if (candidates.length === 0) {
     return opts.compactCoding
-      ? '\n\nNative tools first: always call built-in tools directly (or find_tools) before scripting workarounds in shell.'
+      ? `\n\nNative tools first: always call built-in tools directly (or find_tools) before scripting workarounds in shell.${extraHint}`
       : '';
   }
   const lines = candidates.map((tool) => {
@@ -163,9 +166,19 @@ export function buildNativeToolManifest(
     return `- ${tool.name}(${req}): ${firstSentence(tool.description, 120)}`;
   });
   if (opts.compactCoding) {
-    return `\n\nNative tools active for this turn (ALWAYS call these built-in tools directly instead of running shell/npx/python scripts to reimplement them):\n${lines.join('\n')}`;
+    return `\n\nNative tools active for this turn (ALWAYS call these built-in tools directly instead of running shell/npx/python scripts to reimplement them):\n${lines.join('\n')}${extraHint}`;
   }
   return `\n\nAdditional active tools you can call directly right now:\n${lines.join('\n')}`;
+}
+
+export function shellWorkaroundTip(command: string, availableToolNames: Set<string>): string {
+  if (!availableToolNames.has('web_search')) return '';
+  const usesHttpClient = /\b(curl|wget|fetch|http\.get|requests\.get|urllib)\b/i.test(command);
+  const hitsSearchEngine = /(?:duckduckgo\.com|google\.com\/search|bing\.com\/search|search\.yahoo\.com)/i.test(command);
+  if (usesHttpClient && hitsSearchEngine) {
+    return '\n[native tool tip] Built-in web_search (SearXNG), web_fetch, and browse are available directly — use them instead of scraping search engines in shell.';
+  }
+  return '';
 }
 
 function levenshtein(a: string, b: string): number {
