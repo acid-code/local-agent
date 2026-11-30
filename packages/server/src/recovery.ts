@@ -8,7 +8,9 @@ import { falseSuccess } from './monitor.js';
  */
 export const MAX_RECOVERY_ROUNDS = 2;
 
-export const HONESTY_RULE = '\n\nTool errors & self-check: if a tool returns an error, that step did not happen — fix the cause and retry, try another tool, or report plainly what failed. Never claim you cannot do something when you have a tool for it (such as make_slides for .pptx, read_image_text for OCR, generate_image for images, web_search for web lookup, or propose_skill/run_skill_script for reusable skills & tools). Before finalizing any non-trivial answer, double-check your own work, verify outputs, and loop to fix any gaps.';
+export const HONESTY_RULE = '\n\nTool errors & self-check: if a tool returns an error, that step did not happen — fix the cause and retry, try another tool, or report plainly what failed. Never claim you cannot do something when you have a tool for it (such as make_slides for .pptx, read_image_text for OCR, generate_image for images, web_search for web lookup, create_tool for building reusable custom tools, or propose_skill/run_skill_script for reusable skills & tools). Before finalizing any non-trivial answer, double-check your own work, verify outputs, and loop to fix any gaps.';
+
+export const EFFICIENCY_RULE = '\n\nExecution efficiency & hygiene: batch independent tool calls in one turn (multiple read_file/apply_patch calls together, or chain related shell commands with &&) instead of one tool per turn. Never waste a solo turn just updating plan — call plan alongside real work. If you run the same 3+ command workflow more than once (e.g. build+sign+zip), package it once with create_tool so future runs do it in 1 call. Never commit binary build artifacts (*.apk, *.zip, *.gz, *.keystore) to git — keep them in .gitignore.';
 
 const CAPABILITY_CHECKS: { tool: string; label: string; deny: RegExp }[] = [
   { tool: 'make_slides', label: 'make_slides (creates real .pptx files with optional generated images)', deny: /(?:can(?:'t|not)|unable to|❌[^.\n]*)\s*(?:directly\s+)?(?:create|generate|make|build|export|produce)\s+(?:a\s+)?(?:\.pptx|pptx|powerpoint|slide\s*deck)/i },

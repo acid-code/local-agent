@@ -435,8 +435,30 @@ export async function scaffoldProject(input: {
 export const CODING_TOOLS: Tool[] = [
   {
     name: 'plan',
-    description: 'Replace or update the visible plan for this coding session. The owner can edit it too. With items, also pass checks: 1-5 acceptance checks that prove it is done (put commands in backticks, e.g. "`npm test` passes"); the run cannot finish until they are verified.',
-    parameters: obj({ items: { type: 'array', items: { type: 'string' } }, itemId: { type: 'string' }, status: { type: 'string' }, text: { type: 'string' }, checks: { type: 'array', items: { type: 'string' } }, evidence: { type: 'string' }, note: { type: 'string' } }),
+    description: 'Replace or update the visible plan for this coding session. The owner can edit it too. Batch updates[] together with real tool calls (never spend a solo turn just updating plan). With items, also pass checks: 1-5 acceptance checks that prove it is done (put commands in backticks, e.g. "`npm test` passes"); the run cannot finish until they are verified.',
+    parameters: obj({
+      items: { type: 'array', items: { type: 'string' } },
+      updates: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            itemId: { type: 'string' },
+            status: { type: 'string' },
+            text: { type: 'string' },
+            evidence: { type: 'string' },
+            note: { type: 'string' },
+          },
+          required: ['itemId'],
+        },
+      },
+      itemId: { type: 'string' },
+      status: { type: 'string' },
+      text: { type: 'string' },
+      checks: { type: 'array', items: { type: 'string' } },
+      evidence: { type: 'string' },
+      note: { type: 'string' },
+    }),
     mutates: () => false,
     approval: () => null,
     async execute(args, ctx) {
@@ -452,18 +474,24 @@ export const CODING_TOOLS: Tool[] = [
         const listed = (plan?.items ?? []).map((item, index) => `${index + 1}. [${item.status}] ${item.text}`).join('\n') || 'Plan cleared.';
         return checks.length ? `${listed}\nAcceptance checks (verified before you finish):\n${checks.map((item) => `- ${item}`).join('\n')}` : listed;
       }
-      if (args.itemId !== undefined && args.itemId !== null && String(args.itemId).trim()) {
-        const key = String(args.itemId).trim();
-        const current = readPlan(ctx.store, sessionId);
-        if (!current?.items.length) throw new Error('No plan yet. Save steps with items first (or call exit_plan_mode).');
-        const index = /^\d+$/.test(key) ? Number(key) - 1 : -1;
-        const target = current.items.find((item) => item.id === key) ?? (index >= 0 ? current.items[index] : undefined);
-        if (!target) {
-          const listed = current.items.map((item, i) => `${i + 1}. [${item.status}] ${item.text}`).join('\n');
-          throw new Error(`No plan item "${key}". Current plan:\n${listed}`);
+      const rawUpdates = Array.isArray(args.updates) && args.updates.length
+        ? (args.updates as Record<string, unknown>[])
+        : (args.itemId !== undefined && args.itemId !== null && String(args.itemId).trim() ? [args] : []);
+      if (rawUpdates.length) {
+        for (const u of rawUpdates.slice(0, 20)) {
+          const key = String(u.itemId ?? '').trim();
+          if (!key) continue;
+          const current = readPlan(ctx.store, sessionId);
+          if (!current?.items.length) throw new Error('No plan yet. Save steps with items first (or call exit_plan_mode).');
+          const index = /^\d+$/.test(key) ? Number(key) - 1 : -1;
+          const target = current.items.find((item) => item.id === key) ?? (index >= 0 ? current.items[index] : undefined);
+          if (!target) {
+            const listed = current.items.map((item, i) => `${i + 1}. [${item.status}] ${item.text}`).join('\n');
+            throw new Error(`No plan item "${key}". Current plan:\n${listed}`);
+          }
+          const note = u.evidence !== undefined ? String(u.evidence) : u.note !== undefined ? String(u.note) : undefined;
+          updatePlanItem(ctx.store, target.id, { status: u.status ? String(u.status) : undefined, text: u.text ? String(u.text) : undefined, note });
         }
-        const note = args.evidence !== undefined ? String(args.evidence) : args.note !== undefined ? String(args.note) : undefined;
-        updatePlanItem(ctx.store, target.id, { status: args.status ? String(args.status) : undefined, text: args.text ? String(args.text) : undefined, note });
         const updated = readPlan(ctx.store, sessionId);
         return updated?.items.length
           ? updated.items.map((item, i) => `${i + 1}. [${item.status}] ${item.text}${item.note ? ` (${item.note})` : ''}`).join('\n')

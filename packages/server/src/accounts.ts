@@ -204,6 +204,7 @@ export const MEMBER_DENIED_TOOLS = new Set([
   'propose_skill',
   'browse',
   'vpn',
+  'create_tool',
 ]);
 
 /**

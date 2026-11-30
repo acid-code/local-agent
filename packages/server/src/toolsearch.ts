@@ -10,14 +10,14 @@ import type { Tool } from './tools.js';
 export const CORE_TOOLS = [
   'read_file', 'write_file', 'create_file', 'list_dir', 'grep', 'glob', 'shell', 'git', 'web_search', 'browse', 'web_fetch',
   'request_secret', 'read_output', 'kb_search', 'load_skill', 'tasks', 'enter_plan_mode', 'think', 'set_focus', 'time_now', 'memory_file',
-  'repo_search', 'repo_memory', 'spawn_agent', 'helpers', 'share_file', 'find_tools',
+  'repo_search', 'repo_memory', 'spawn_agent', 'helpers', 'share_file', 'find_tools', 'create_tool',
 ];
 
 /** Lean coding-first core toolset for Pi/Cline-style compact coding mode (discoverable tools stay reachable via find_tools). */
 export const COMPACT_CODING_TOOLS = [
   'read_file', 'write_file', 'apply_patch', 'list_dir', 'grep', 'glob', 'shell', 'git',
   'web_search', 'web_fetch', 'browse', 'repo_memory', 'repo_search', 'load_skill',
-  'plan', 'enter_plan_mode', 'exit_plan_mode', 'read_output', 'set_focus', 'spawn_agent', 'helpers', 'share_file',
+  'plan', 'enter_plan_mode', 'exit_plan_mode', 'read_output', 'create_tool', 'spawn_agent', 'helpers', 'share_file',
 ];
 
 /** Below this many allowed tools the whole list is offered and find_tools is not needed. */

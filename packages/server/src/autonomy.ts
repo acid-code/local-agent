@@ -28,7 +28,7 @@ const act = (args: Record<string, unknown>) => String(args.action || (args.id ? 
 
 export const HELPER_LIMITS = { perChat: 3, total: 4, defaultSteps: 8, maxSteps: 24, defaultMinutes: 10, minMinutes: 1, maxMinutes: 30, maxTimersPerPersona: 20 };
 /** A helper never gets these: no helpers of helpers, no scheduling or creating new projects from the background. */
-export const HELPER_DENIED = ['spawn_agent', 'helpers', 'manage_timer', 'manage_trigger', 'create_project'];
+export const HELPER_DENIED = ['spawn_agent', 'helpers', 'manage_timer', 'manage_trigger', 'create_project', 'create_tool'];
 export const HELPER_WORKTREE_ROOT = '/tmp/la-worktrees';
 
 export type HelperRole = 'research' | 'verify' | 'coder' | 'general';

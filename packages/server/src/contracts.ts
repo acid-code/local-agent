@@ -41,6 +41,13 @@ const toolSchemas: Record<string, z.ZodTypeAny> = {
   // One object (not a union) so the model sees every field. No arguments reads the current plan.
   plan: z.object({
     items: z.array(z.string().min(1)).min(1).max(20).optional().describe('The full list of steps. Replaces the current plan.'),
+    updates: z.array(z.object({
+      itemId: z.string().min(1),
+      status: z.string().optional(),
+      text: z.string().optional(),
+      evidence: z.string().optional(),
+      note: z.string().optional(),
+    })).max(20).optional().describe('Batch multiple plan item updates in a single call.'),
     itemId: z.string().min(1).optional().describe('Id of one plan item to update instead of replacing the plan.'),
     status: z.string().optional().describe('New status for itemId: pending, doing, done, or blocked.'),
     text: z.string().optional().describe('New text for itemId.'),
@@ -101,6 +108,17 @@ const toolSchemas: Record<string, z.ZodTypeAny> = {
     use_vpn: z.boolean().optional().describe('Optional (default false). ONLY set true when the user explicitly asks to route through VPN or a site is geo-blocked.'),
     timeout_sec: z.number().min(10).max(900).optional().describe('Optional timeout in seconds (10-900, default 600). Use higher values for heavy builds like Gradle/Android.'),
     why: z.string().optional().describe('Optional 3-8 word intent shown in the step log.'),
+  }),
+  create_tool: z.object({
+    action: z.enum(['save', 'run', 'list', 'delete']).optional().describe('save (default), run, list, or delete a reusable custom tool.'),
+    name: z.string().optional().describe('Snake_case tool name (3-40 lowercase chars, e.g. build_bus_apk).'),
+    description: z.string().optional().describe('One-line description shown when the tool is registered.'),
+    parameters: z.record(z.unknown()).optional().describe('Optional JSON Schema object for tool parameters.'),
+    runtime: z.enum(['bash', 'node', 'python3']).optional().describe('Script runtime (default bash).'),
+    code: z.string().optional().describe('Executable script reading args from LA_TOOL_ARGS JSON env var.'),
+    test_args: z.record(z.unknown()).optional().describe('Optional JSON args used for the smoke test when saving.'),
+    args: z.record(z.unknown()).optional().describe('Arguments passed when action="run".'),
+    timeout_sec: z.number().min(10).max(600).optional().describe('Timeout in seconds (10-600, default 120).'),
   }),
   write_file: z.object({
     path: z.string().min(1),

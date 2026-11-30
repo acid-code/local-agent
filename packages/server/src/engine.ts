@@ -57,7 +57,9 @@ import { CrashError, InterruptedToolError, StopError, clampText, now } from './u
 import type { Vault } from './vault.js';
 import { cleanupHebrew } from './hebrew-cleanup.js';
 import { LONG_TASK_STEPS, MAX_TASK_ROUNDS, TASKS_HINT, completeFinalReplyTask, enterPlanModeTool, exitPlanModeTool, openTasks, tasksNote, tasksTool } from './tasks.js';
-import { HONESTY_RULE, checkFinalReply, recoveryHint } from './recovery.js';
+import { EFFICIENCY_RULE, HONESTY_RULE, checkFinalReply, recoveryHint } from './recovery.js';
+import { createToolTool, loadCustomTools } from './custom-tools.js';
+import { auditDeliverables, runFastCritic } from './critic.js';
 import { ocrTool, understandImageTool, type ImageAnalysisResult, type OcrMode, type OcrResult } from './ocr.js';
 import { getLanguage, languageHint, replyLanguage, wantsCleanup } from './language.js';
 import { CITE_HINT, findContextTool, shareFileTool } from './files.js';
@@ -1360,9 +1362,11 @@ export class Engine {
         ? 'high'
         : current.cursor.autoRole === 'fast'
           ? 'low'
-          : (current.cursor.stage === 'implement' && current.cursor.turn > 0)
-            ? 'medium'
-            : undefined;
+          : (current.cursor.stage === 'implement' && current.cursor.turn >= 4 && !current.cursor.failStreak && !(current.cursor.criticRounds ?? 0))
+            ? 'low'
+            : (current.cursor.stage === 'implement' && (current.cursor.turn > 0 || Boolean(current.cursor.failStreak) || (current.cursor.criticRounds ?? 0) > 0))
+              ? 'medium'
+              : undefined;
     const sessionEffort = explicitEffort ?? autoEffort;
     const thinkingOn = current.cursor.noThink || sessionEffort === 'off'
       ? false
@@ -1757,6 +1761,58 @@ export class Engine {
         return;
       }
       if (open.length) text += `\n\n⚠️ ${open.length} task(s) still open: ${open.join('; ')}`;
+      if (check.action === 'ok' && !current.cursor.helperId && !current.cursor.noTools && (current.cursor.criticRounds ?? 0) < 1 && maxSteps - current.cursor.turn > 1 && process.env.LA_CRITIC !== '0') {
+        const allSteps = this.store.listSteps(run.id);
+        let critic = auditDeliverables(allSteps, text);
+        const doneTools = allSteps.filter((s) => s.kind === 'tool' && s.status === 'completed');
+        const substantive = doneTools.length >= 4 && doneTools.some((s) => ['write_file', 'create_file', 'apply_patch', 'edit_file', 'share_file'].includes(s.name));
+        const fast = critic.verdict === 'pass' && substantive && (!process.env.VITEST || process.env.LA_CRITIC === '1') ? this.routerModel() : undefined;
+        if (fast) {
+          const fastProvRow = this.store.getProvider(fast.providerId);
+          if (fastProvRow) {
+            const fastRes = await runFastCritic({
+              userRequest: this.userText(run),
+              steps: allSteps,
+              draftReply: text,
+              provider: this.providerOverride ? this.providerOverride(fast) : providerFor(fast, fastProvRow, this.fetchImpl),
+              modelApiName: fast.apiName,
+              signal,
+            });
+            critic = fastRes.verdict === 'revise'
+              ? { ...fastRes, source: 'combined', efficiencyNote: critic.efficiencyNote }
+              : { ...critic, score: fastRes.score, warnings: [...critic.warnings, ...fastRes.warnings], source: 'combined' };
+          }
+        }
+        if (critic.verdict === 'revise' || critic.warnings.length > 0 || critic.source === 'combined' || critic.efficiencyNote) {
+          this.store.addStep({
+            runId: run.id, kind: 'contract', name: 'critic', status: 'completed',
+            input: { score: critic.score, source: critic.source },
+            output: [critic.verdict.toUpperCase(), ...critic.blockers, ...critic.warnings, critic.efficiencyNote].filter(Boolean).join(' · '),
+            toolCallId: null, turn: current.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: null, startedAt: now(),
+          });
+        }
+        if (critic.verdict === 'revise' && critic.blockers.length > 0) {
+          this.store.updateStep(step.id, { status: 'completed', output: { text, discarded: 'critic QA blocker' }, tokensIn: usage.inputTokens, tokensOut: usage.outputTokens, costUsd: cost, latencyMs: Date.now() - started, endedAt: now() });
+          this.bus.publish({ type: 'step', runId: run.id, step: this.store.getStep(step.id) });
+          this.store.addLog('warn', `Run ${run.id}: Critic QA flagged ${critic.blockers.length} blocker(s). Asking ${model.name} to fix.`, undefined, 'engine');
+          const fresh = this.store.getRun(run.id)!;
+          const criticNote = `\n\nCRITIC QA BLOCKER (fix before answering the user):\n${critic.blockers.map((b) => `- ${b}`).join('\n')}`;
+          this.store.updateRun(run.id, {
+            cursor: {
+              ...current.cursor,
+              ...(fresh.cursor.steering ? { steering: fresh.cursor.steering } : {}),
+              phase: 'model',
+              turn: current.cursor.turn + 1,
+              criticRounds: (current.cursor.criticRounds ?? 0) + 1,
+              recovery: { rounds, note: criticNote },
+            },
+            inputTokens: fresh.inputTokens + usage.inputTokens,
+            outputTokens: fresh.outputTokens + usage.outputTokens,
+            costUsd: fresh.costUsd + cost,
+          });
+          return;
+        }
+      }
       if (check.action === 'footer') {
         text += check.footer;
         this.store.addLog('warn', `Run ${run.id}: ${check.reason} Added a note to the reply.`, undefined, 'engine');
@@ -2117,7 +2173,7 @@ export class Engine {
             const done = activePlan.items.filter((item) => item.status === 'done').length;
             const nextIdx = activePlan.items.findIndex((item) => item.status !== 'done' && item.status !== 'blocked');
             if (nextIdx >= 0) {
-              planNote = `\n\n[plan] ${done}/${activePlan.items.length} done · next step #${nextIdx + 1}: "${activePlan.items[nextIdx]!.text}" — match this exact step and call plan({ itemId: "${nextIdx + 1}", status: "done", evidence: "..." }) as soon as you finish it.`;
+              planNote = `\n\n[plan] ${done}/${activePlan.items.length} done · next step #${nextIdx + 1}: "${activePlan.items[nextIdx]!.text}" — batch plan({ itemId: "${nextIdx + 1}", status: "done", evidence: "..." }) in the same turn as your next tool call (no solo plan turn).`;
             }
           }
         }
@@ -2534,8 +2590,8 @@ export class Engine {
     // it. Keep static persona rules & capabilities at the very front, semi-static repo docs/index next, and volatile
     // memory/date notes at the tail so prefix hits stay high across days and memory edits.
     const system = cacheFriendly
-      ? `${agent.systemPrompt}${teamNote}${searchFirstNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${languageNote}${rulesNote}${sharedRepoNote}${memoryNote}${dateNote}`
-      : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${compactManifest}${routerNote}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
+      ? `${agent.systemPrompt}${teamNote}${searchFirstNote}${kbHint}${citeHint}${HONESTY_RULE}${EFFICIENCY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${languageNote}${rulesNote}${sharedRepoNote}${memoryNote}${dateNote}`
+      : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${compactManifest}${routerNote}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${EFFICIENCY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
     const preambleGuess = `${system}\n${notes.map((note) => note.content).join('\n')}`;
     if (model.providerId === 'prov_gemini' && estimateTokens(preambleGuess, 'gemini') > budget * 0.75) {
       const key = process.env.GEMINI_API_KEY;
@@ -3104,7 +3160,29 @@ export class Engine {
     const { tools: allowed, servers } = this.allowedTools(agent, sessionMode, stage, subset, helper, stablePrefix);
     // Tools the persona's contract would reject are never offered (they only cost tokens and a failed call).
     const contract = contractForAgent(agent.name);
-    const permitted = allowed.filter((tool) => contractAllows(contract, tool.name, servers));
+    let activeCustomNames: string[] | null = null;
+    if ((agent.ownerId || OWNER_ID) === OWNER_ID && !helper && !subset) {
+      const diskCustomNames = loadCustomTools(this.libraryDir).map((t) => t.name);
+      if (!all && run) {
+        if (run.cursor.customTools === undefined) {
+          run.cursor.customTools = diskCustomNames;
+          const stored = this.store.getRun(run.id);
+          if (stored && stored.cursor.customTools === undefined) {
+            this.store.updateRun(run.id, { cursor: { ...stored.cursor, customTools: diskCustomNames } });
+          }
+        }
+        activeCustomNames = run.cursor.customTools;
+      } else {
+        activeCustomNames = diskCustomNames;
+      }
+    }
+    const diskCustomSet = activeCustomNames ? new Set(loadCustomTools(this.libraryDir).map((t) => t.name)) : null;
+    const activeCustomSet = activeCustomNames ? new Set(activeCustomNames) : null;
+    const permitted = allowed.filter((tool) => {
+      if (!diskCustomSet?.has(tool.name) && !contractAllows(contract, tool.name, servers)) return false;
+      if (!all && diskCustomSet?.has(tool.name) && activeCustomSet && !activeCustomSet.has(tool.name)) return false;
+      return true;
+    });
     const hideDuplicateTasks = (list: Tool[]) => list.some((tool) => tool.name === 'plan') && !agent.toolAllowlist.includes('tasks')
       ? list.filter((tool) => tool.name !== 'tasks')
       : list;
@@ -3123,6 +3201,9 @@ export class Engine {
       for (const tool of CODING_TOOLS) {
         if (!compactCoding || COMPACT_CODING_TOOLS.includes(tool.name)) core.add(tool.name);
       }
+    }
+    if (activeCustomNames) {
+      for (const name of activeCustomNames) core.add(name);
     }
     if (permitted.some((tool) => tool.name === 'plan' && core.has('plan')) && !agent.toolAllowlist.includes('tasks')) core.delete('tasks');
     const base = permitted.filter((tool) => core.has(tool.name)).sort((a, b) => a.name.localeCompare(b.name));
@@ -3190,6 +3271,9 @@ export class Engine {
       for (const tool of CODING_TOOLS) {
         if (!compactCoding || COMPACT_CODING_TOOLS.includes(tool.name)) core.add(tool.name);
       }
+    }
+    if ((agent.ownerId || OWNER_ID) === OWNER_ID && !run.cursor.helperId && !run.cursor.toolSubset) {
+      for (const ct of loadCustomTools(this.libraryDir)) core.add(ct.name);
     }
     if (permitted.some((tool) => tool.name === 'plan' && core.has('plan')) && !agent.toolAllowlist.includes('tasks')) core.delete('tasks');
     const baseNames = new Set(permitted.filter((tool) => core.has(tool.name)).map((tool) => tool.name));
@@ -3351,6 +3435,7 @@ export class Engine {
         names.add('shell');
       }
       names.add('create_project');
+      names.add('create_tool');
       names.add('repo_memory');
       names.add('repo_search');
       names.add('vercel');
@@ -3377,9 +3462,13 @@ export class Engine {
     // A helper run gets only the tools it was started with (never more than its persona allows).
     if (subset) for (const name of [...names]) if (!subset.includes(name)) names.delete(name);
     if (helper) for (const name of HELPER_DENIED) names.delete(name);
+    const customTools = (agent.ownerId || OWNER_ID) === OWNER_ID && !helper && !subset
+      ? loadCustomTools(this.libraryDir)
+      : [];
+    for (const ct of customTools) names.add(ct.name);
     // Built-in connectors the owner switched off take their tools with them.
     for (const name of disabledConnectorTools(this.store)) names.delete(name);
-    const catalog = [...toolsFor([...names]), ...CODING_TOOLS, requestSecretTool(), readOutputTool(), skillScriptTool(), kbSearchTool(), loadSkillTool(), setFocusTool(), repoSyncTool(), repoMemoryTool(), repoSearchTool(), findContextTool(), shareFileTool(() => this.libraryDir), imageTool({ dataDir: this.libraryDir, fetchImpl: this.fetchImpl, memory: this.memory }), fetchImageTool({ dataDir: this.libraryDir, fetchImpl: this.fetchImpl }),     ...slidesTools({ dataDir: this.libraryDir, photo: async (query, ctx) => ({ fileId: (await fetchWebImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, searxngUrl: this.store.getSettings().searxngUrl || process.env.SEARXNG_URL || '' }, { query, ownerId: ctx.ownerId, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }), image: async (prompt, ctx) => { try { return { fileId: (await generateImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, memory: this.memory }, { prompt, ownerId: ctx.ownerId, shape: 'landscape', sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }; } catch { const searxngUrl = this.store.getSettings().searxngUrl || process.env.SEARXNG_URL || ''; return { fileId: (await fetchWebImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, searxngUrl }, { query: prompt, ownerId: ctx.ownerId, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }; } } }), ...this.autonomy.tools(), tasksTool(), enterPlanModeTool(), exitPlanModeTool(), memoryFileTool(), searchChatsTool(), proposeSkillTool(), ...CONNECTOR_TOOLS(), ...vercelTools(), ...(this.ocrReader ? [ocrTool(this.ocrReader)] : []), ...(this.imageAnalyzer ? [understandImageTool(this.imageAnalyzer)] : []), ...this.extraTools, ...mcp.map((row) => row.tool)];
+    const catalog = [...toolsFor([...names]), ...CODING_TOOLS, requestSecretTool(), readOutputTool(), skillScriptTool(), kbSearchTool(), loadSkillTool(), setFocusTool(), repoSyncTool(), repoMemoryTool(), repoSearchTool(), findContextTool(), shareFileTool(() => this.libraryDir), imageTool({ dataDir: this.libraryDir, fetchImpl: this.fetchImpl, memory: this.memory }), fetchImageTool({ dataDir: this.libraryDir, fetchImpl: this.fetchImpl }),     ...slidesTools({ dataDir: this.libraryDir, photo: async (query, ctx) => ({ fileId: (await fetchWebImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, searxngUrl: this.store.getSettings().searxngUrl || process.env.SEARXNG_URL || '' }, { query, ownerId: ctx.ownerId, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }), image: async (prompt, ctx) => { try { return { fileId: (await generateImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, memory: this.memory }, { prompt, ownerId: ctx.ownerId, shape: 'landscape', sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }; } catch { const searxngUrl = this.store.getSettings().searxngUrl || process.env.SEARXNG_URL || ''; return { fileId: (await fetchWebImage({ store: this.store, dataDir: this.libraryDir, fetchImpl: this.fetchImpl, searxngUrl }, { query: prompt, ownerId: ctx.ownerId, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId ?? null, signal: ctx.signal })).file.id }; } } }), ...this.autonomy.tools(), tasksTool(), enterPlanModeTool(), exitPlanModeTool(), memoryFileTool(), searchChatsTool(), proposeSkillTool(), createToolTool(() => this.libraryDir), ...CONNECTOR_TOOLS(), ...vercelTools(), ...(this.ocrReader ? [ocrTool(this.ocrReader)] : []), ...(this.imageAnalyzer ? [understandImageTool(this.imageAnalyzer)] : []), ...this.extraTools, ...customTools, ...mcp.map((row) => row.tool)];
     const seen = new Set<string>();
     const vpnConfigured = Boolean(this.vpn?.isConfigured());
     const chosen = catalog.filter((tool) => {
@@ -3994,7 +4083,7 @@ function turnRoots(store: Store, run: RunRow, dataDir = '') {
 }
 
 /** Tools a script may not call: no nesting, no helpers or scheduling, nothing that pauses for the user. */
-const SCRIPT_DENIED = new Set(['run_tool_script', 'spawn_agent', 'helpers', 'manage_timer', 'manage_trigger', 'request_secret', 'request_folder', 'propose_skill', 'handoff_cli']);
+const SCRIPT_DENIED = new Set(['run_tool_script', 'spawn_agent', 'helpers', 'manage_timer', 'manage_trigger', 'request_secret', 'request_folder', 'propose_skill', 'handoff_cli', 'create_tool']);
 const SCRIPT_MAX_STEPS = 10;
 /** How long a chat waits in the big-model queue (or for the other llama-server model) before failing clearly. */
 /** How long a run waits for the other llama-server model's chat (one step on the uncensored model is a few minutes). */
@@ -4190,7 +4279,7 @@ export function stableJson(value: unknown): string {
 export const CONTRACT_ALWAYS = new Set([
   'request_secret', 'kb_search', 'load_skill', 'manage_timer', 'manage_trigger',
   'time_now', 'tasks', 'plan', 'enter_plan_mode', 'exit_plan_mode', 'set_focus', 'think', 'memory_file', 'remember', 'recall', 'search_chats', 'sqlite_query', 'web_search', 'web_fetch',
-  'spawn_agent', 'helpers', 'propose_skill', 'read_output', 'run_skill_script', 'run_tool_script',
+  'spawn_agent', 'helpers', 'propose_skill', 'create_tool', 'read_output', 'run_skill_script', 'run_tool_script',
   'find_context', 'share_file', 'make_slides', 'read_slides', 'slide_draft', 'fetch_image', 'browse', 'vpn', 'create_project', 'vercel', 'turbo_inspect', 'read_image_text', 'understand_image', 'generate_image', 'repo_sync',
   'repo_memory', 'repo_search',
   'create_file', 'write_file', 'read_file', 'list_dir', 'grep', 'glob', 'apply_patch', 'shell', 'git', 'find_tools',

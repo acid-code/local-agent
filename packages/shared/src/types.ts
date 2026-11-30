@@ -73,6 +73,8 @@ export interface RunCursor {
   /** A task list with 2+ items was set: allow more model turns. taskRounds counts verify-before-done send-backs. */
   longTask?: boolean;
   taskRounds?: number;
+  criticRounds?: number;
+  customTools?: string[];
   /** Background helper limits: fewer model steps, a shorter wall clock, and only these tools. */
   maxSteps?: number;
   timeoutMs?: number;
