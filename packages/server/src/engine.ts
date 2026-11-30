@@ -353,6 +353,7 @@ export class Engine {
         if (ended?.cursor.helperId && ['completed', 'failed', 'stopped', 'interrupted', 'cancelled'].includes(ended.status)) this.autonomy.deliver(ended);
         if (ended && ['completed', 'stopped'].includes(ended.status) && !ended.cursor.helperId && !process.env.VITEST) {
           void this.maybeAutoCompact(ended.sessionId);
+          void this.saveSlotCheckpoint(ended);
           this.schedulePostRunPrewarm(ended);
         }
         // After the first exchange the side model names the chat (3-6 words, the chat's language).
@@ -755,9 +756,37 @@ export class Engine {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ filename }),
-        signal: signal ?? AbortSignal.timeout(15_000),
+        signal: signal ?? AbortSignal.timeout(30_000),
       });
       return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Save live llama-server slot 0 to disk right when a run ends/stops so smaller runs cannot silently evict a 50K+ cache. */
+  private async saveSlotCheckpoint(ended: RunRow): Promise<boolean> {
+    if (this.busyRuns() > 0 || ended.cursor.helperId) return false;
+    const session = this.store.getSession(ended.sessionId);
+    const modelId = session?.activeModelId || ended.modelId;
+    const model = modelId ? this.store.getModel(modelId) : undefined;
+    const providerRow = model ? this.store.getProvider(model.providerId) : undefined;
+    if (!session || !model || !providerRow?.baseUrl) return false;
+    if (!(isLlamaServerProvider(providerRow) || isUncensoredProvider(providerRow))) return false;
+    const root = providerRow.baseUrl.replace(/\/+$/, '').replace(/\/v1\/?$/, '');
+    try {
+      const slotRes = await this.fetchImpl(`${root}/slots`, { signal: AbortSignal.timeout(1500) });
+      if (!slotRes.ok) return false;
+      const slots = await slotRes.json() as { is_processing?: boolean; id_task?: number; n_prompt_tokens?: number }[];
+      if (slots.some((s) => s.is_processing)) return false;
+      const kind = isUncensoredProvider(providerRow) ? 'uncensored' : 'qwen';
+      const ok = await this.llamaSlotAction(providerRow, 'save', this.slotCacheFile(kind, ended.sessionId));
+      if (ok) {
+        this.lastLlamaSlot.set(kind, ended.sessionId);
+        const taskId = slots[0]?.id_task;
+        if (typeof taskId === 'number' && taskId >= 0) this.lastSlotTaskId.set(kind, taskId);
+      }
+      return ok;
     } catch {
       return false;
     }
@@ -830,7 +859,7 @@ export class Engine {
       }
       const kind = isUncensoredProvider(providerRow) ? 'uncensored' : 'qwen';
       this.lastLlamaSlot.set(kind, ended.sessionId);
-      if (inputTokens >= 4000 || built.messages.length >= 6) {
+      if (inputTokens >= 2000 || built.messages.length >= 4) {
         await this.llamaSlotAction(providerRow, 'save', this.slotCacheFile(kind, ended.sessionId), abort.signal);
       }
       const taskId = await this.llamaSlotTaskId(providerRow, abort.signal);
@@ -2698,9 +2727,11 @@ export class Engine {
       }));
     const rawContextTokens = rawContextMessages.reduce((sum, m) => sum + estimateTokens(m.content, tok) + 12, 0)
       + estimateTokens(system, tok) + toolSchemaTokens;
-    const compactPctRaw = Number(process.env.LA_BOUNDARY_COMPACT_PCT ?? 60);
-    const compactThreshold = Number.isFinite(compactPctRaw) ? Math.max(0, Math.min(100, compactPctRaw)) / 100 : 0.6;
-    const shouldCompactBoundary = !cacheFriendly || rawContextTokens >= fullBudget * compactThreshold;
+    const compactPctRaw = Number(process.env.LA_BOUNDARY_COMPACT_PCT ?? 35);
+    const compactThreshold = Number.isFinite(compactPctRaw) ? Math.max(0, Math.min(100, compactPctRaw)) / 100 : 0.35;
+    const compactTokCapRaw = Number(process.env.LA_BOUNDARY_COMPACT_TOKENS ?? 55_000);
+    const compactTokCap = Number.isFinite(compactTokCapRaw) && compactTokCapRaw > 0 ? compactTokCapRaw : Number.POSITIVE_INFINITY;
+    const shouldCompactBoundary = !cacheFriendly || rawContextTokens >= Math.min(fullBudget * compactThreshold, compactTokCap);
     const boundary = run.cursor.digestIds === undefined
       ? (shouldCompactBoundary
           ? selectBoundaryDigests(rawContextMessages, new Set(runMessageIds), effectiveDigestIds)
