@@ -10,7 +10,7 @@ import { t } from '../i18n';
 
 export interface PanelAgent extends FaceAgent { id: string; name: string; title?: string; description?: string; systemPrompt?: string; modelId?: string | null; toolAllowlist?: string[]; workshopIds?: string[]; strategy?: string | null; notify?: 'all' | 'mute'; language?: 'auto' | 'match' | 'en' | 'he'; hebrewCleanup?: 'inherit' | 'auto' | 'on' | 'off'; voiceReply?: boolean; voiceName?: string }
 interface Skill { slug: string; name: string; enabled?: boolean }
-interface MemoryFile { kind: 'user' | 'notes'; title: string; cap: number; content: string }
+interface MemoryFile { kind: 'user' | 'taste' | 'lessons' | 'notes'; title: string; cap: number; content: string }
 export interface WorkspaceRow { id: string; label: string; path: string; kind: 'folder' | 'repo'; source: 'agent' | 'project'; remote: string | null; branch: string | null; dirty: number; sets: string[] }
 export interface WorkspaceSet { id: string; name: string; projects: string[] }
 
@@ -216,13 +216,23 @@ export function PersonaPanel({ agent, tab, onTab, onClose, onSaved, ws, canManag
           </details>
           <details className="pane-more-section">
             <summary>{t('Memory')}</summary>
-            <p className="faint panel-note">{t('Two short files the persona reads every time and keeps up to date itself. When one gets full it merges and trims.')}</p>
-            {memory === null ? <div className="skeleton-lines"><span /></div> : memory.map((file) => (
-              <label key={file.kind} className="field memory-field">
-                <span className="row"><span className="grow">{file.title}</span><span className={file.content.length > file.cap ? 'faint mono over' : 'faint mono'}>{file.content.length}/{file.cap}</span></span>
-                <textarea rows={file.kind === 'user' ? 3 : 5} value={file.content} maxLength={file.cap} placeholder={file.kind === 'user' ? t('About you: preferences, context') : t('Its own working notes')} onChange={(event) => saveMemory(file.kind, event.target.value)} />
-              </label>
-            ))}
+            <p className="faint panel-note">{t('Persona-specific capped files (USER, TASTE, LESSONS, NOTES) merged with your shared Brain & Taste settings.')}</p>
+            {memory === null ? <div className="skeleton-lines"><span /></div> : memory.map((file) => {
+              const rows = file.kind === 'user' || file.kind === 'taste' ? 3 : 4;
+              const placeholder = file.kind === 'user'
+                ? t('About you: preferences, environment')
+                : file.kind === 'taste'
+                  ? t('Quality bar, UI & engineering standards')
+                  : file.kind === 'lessons'
+                    ? t('Pitfalls & fixes captured from past runs')
+                    : t('Its own working notes');
+              return (
+                <label key={file.kind} className="field memory-field">
+                  <span className="row"><span className="grow">{file.title}</span><span className={file.content.length > file.cap ? 'faint mono over' : 'faint mono'}>{file.content.length}/{file.cap}</span></span>
+                  <textarea rows={rows} value={file.content} maxLength={file.cap} placeholder={placeholder} onChange={(event) => saveMemory(file.kind, event.target.value)} />
+                </label>
+              );
+            })}
           </details>
           <details className="pane-more-section">
             <summary>{t('Tools and skills')}</summary>

@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { hebrewVariants, stripNiqqud } from '@local-agent/shared';
@@ -18,9 +19,53 @@ const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
 
 // ── Capped memory files ──────────────────────────────────────────────────────
 
-export const MEMORY_CAPS = { user: 1500, notes: 3000 } as const;
+export const MEMORY_CAPS = { user: 1500, taste: 1500, lessons: 2500, notes: 3000 } as const;
 export type MemoryKind = keyof typeof MEMORY_CAPS;
-const MEMORY_TITLES: Record<MemoryKind, string> = { user: 'USER', notes: 'NOTES' };
+export const SHARED_BRAIN_KINDS = ['user', 'taste', 'lessons'] as const;
+export type SharedBrainKind = (typeof SHARED_BRAIN_KINDS)[number];
+const MEMORY_TITLES: Record<MemoryKind, string> = { user: 'USER', taste: 'TASTE', lessons: 'LESSONS', notes: 'NOTES' };
+
+export function isMemoryKind(value: string): value is MemoryKind {
+  return Object.prototype.hasOwnProperty.call(MEMORY_CAPS, value);
+}
+
+export function isSharedBrainKind(value: string): value is SharedBrainKind {
+  return (SHARED_BRAIN_KINDS as readonly string[]).includes(value);
+}
+
+export function sharedBrainId(ownerId: string): string {
+  return `__brain__:${ownerId || OWNER_ID}`;
+}
+
+export function brainDir(dataDir: string): string {
+  return path.join(dataDir, 'brain');
+}
+
+export function syncBrainFileToDisk(dataDir: string | undefined, ownerId: string, kind: SharedBrainKind, content: string): void {
+  if (!dataDir || (ownerId || OWNER_ID) !== OWNER_ID) return;
+  try {
+    const dir = brainDir(dataDir);
+    fsSync.mkdirSync(dir, { recursive: true });
+    fsSync.writeFileSync(path.join(dir, `${MEMORY_TITLES[kind]}.md`), content ? `${content}\n` : '', 'utf8');
+  } catch { /* disk mirror is best-effort */ }
+}
+
+export function seedBrainFromDisk(store: Store, ownerId: string, kind: SharedBrainKind, dataDir?: string): string {
+  const targetId = sharedBrainId(ownerId);
+  const existing = readMemoryFile(store, targetId, kind);
+  if (existing || !dataDir || (ownerId || OWNER_ID) !== OWNER_ID) return existing;
+  try {
+    const file = path.join(brainDir(dataDir), `${MEMORY_TITLES[kind]}.md`);
+    if (!fsSync.existsSync(file)) return '';
+    const raw = fsSync.readFileSync(file, 'utf8').replace(/\r\n/g, '\n').trim();
+    if (!raw) return '';
+    const trimmed = raw.slice(0, MEMORY_CAPS[kind]).trim();
+    writeMemoryFile(store, targetId, kind, trimmed);
+    return trimmed;
+  } catch {
+    return '';
+  }
+}
 
 function ensureMemory(store: Store) {
   store.db.exec('CREATE TABLE IF NOT EXISTS memory_files (agent_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (agent_id, kind))');
@@ -39,36 +84,90 @@ export function writeMemoryFile(store: Store, agentId: string, kind: MemoryKind,
   return text;
 }
 
+export function readSharedBrainFile(store: Store, ownerId: string, kind: SharedBrainKind, dataDir?: string): string {
+  return seedBrainFromDisk(store, ownerId, kind, dataDir);
+}
+
+export function writeSharedBrainFile(store: Store, ownerId: string, kind: SharedBrainKind, content: string, dataDir?: string): string {
+  const saved = writeMemoryFile(store, sharedBrainId(ownerId), kind, content);
+  syncBrainFileToDisk(dataDir, ownerId, kind, saved);
+  return saved;
+}
+
+export function sharedBrainFiles(store: Store, ownerId: string, dataDir?: string) {
+  return SHARED_BRAIN_KINDS.map((kind) => ({
+    kind,
+    title: MEMORY_TITLES[kind],
+    filename: `${MEMORY_TITLES[kind]}.md`,
+    cap: MEMORY_CAPS[kind],
+    content: readSharedBrainFile(store, ownerId, kind, dataDir),
+  }));
+}
+
 export function memoryFiles(store: Store, agentId: string) {
   return (Object.keys(MEMORY_CAPS) as MemoryKind[]).map((kind) => ({ kind, title: MEMORY_TITLES[kind], cap: MEMORY_CAPS[kind], content: readMemoryFile(store, agentId, kind) }));
 }
 
+export function combinedMemory(store: Store, agentId: string, kind: MemoryKind, opts: { ownerId?: string; dataDir?: string } = {}): string {
+  const persona = readMemoryFile(store, agentId, kind);
+  const shared = isSharedBrainKind(kind) && opts.ownerId ? readSharedBrainFile(store, opts.ownerId, kind, opts.dataDir) : '';
+  if (!shared) return persona;
+  if (!persona) return shared;
+  const seen = new Set(shared.split('\n').map((l) => l.trim()).filter(Boolean));
+  const extra = persona.split('\n').filter((l) => {
+    const trimmed = l.trim();
+    return !trimmed || !seen.has(trimmed);
+  });
+  return [shared, ...extra].filter(Boolean).join('\n').trim();
+}
+
 /** Always in the system prompt (they are small by design). */
-export function memoryBrief(store: Store, agentId: string): string {
-  const parts = memoryFiles(store, agentId).filter((file) => file.content);
-  if (!parts.length) return '\n\nYour memory files are empty. Use memory_file to keep durable facts: USER for the person (preferences, context), NOTES for your own working knowledge.';
+export function memoryBrief(store: Store, agentId: string, opts: { ownerId?: string; dataDir?: string } = {}): string {
+  const parts = (Object.keys(MEMORY_CAPS) as MemoryKind[])
+    .map((kind) => ({ kind, title: MEMORY_TITLES[kind], cap: MEMORY_CAPS[kind], content: combinedMemory(store, agentId, kind, opts) }))
+    .filter((file) => file.content);
+  if (!parts.length) {
+    return '\n\nYour memory files are empty. Use memory_file to keep durable facts: USER (person & environment), TASTE (quality bar & preferences), LESSONS (pitfalls & fixes), NOTES (working knowledge).';
+  }
   return `\n\nYour memory files (keep them short; consolidate when near the cap):\n${parts.map((file) => `## ${file.title} (${file.content.length}/${file.cap})\n${file.content}`).join('\n')}`;
 }
 
 export function memoryFileTool(): Tool {
   return {
     name: 'memory_file',
-    description: `Your two capped memory files. USER (${MEMORY_CAPS.user} chars): durable facts about the person. NOTES (${MEMORY_CAPS.notes} chars): your own working knowledge. action: read | append (text) | replace (text, to consolidate). An append that would pass the cap is refused: read, then replace with a shorter merged version.`,
-    parameters: obj({ file: { type: 'string', enum: ['user', 'notes'] }, action: { type: 'string', enum: ['read', 'append', 'replace'] }, text: { type: 'string' } }, ['file', 'action']),
+    description: `Structured capped memory files. USER (${MEMORY_CAPS.user} chars): durable facts about the person & environment. TASTE (${MEMORY_CAPS.taste} chars): quality bar, UI/engineering standards & dislikes. LESSONS (${MEMORY_CAPS.lessons} chars): pitfalls and fixes so mistakes never repeat. NOTES (${MEMORY_CAPS.notes} chars): your own working knowledge. Pass scope="shared" to update account-wide USER/TASTE/LESSONS across all personas, or omit/scope="persona" for this persona. action: read | append (text) | replace (text, to consolidate).`,
+    parameters: obj({
+      file: { type: 'string', enum: ['user', 'taste', 'lessons', 'notes'] },
+      action: { type: 'string', enum: ['read', 'append', 'replace'] },
+      text: { type: 'string' },
+      scope: { type: 'string', enum: ['persona', 'shared'] },
+    }, ['file', 'action']),
     mutates: () => false,
     approval: () => null,
     async execute(args, ctx) {
-      const kind = (args.file === 'user' ? 'user' : 'notes') as MemoryKind;
-      const current = readMemoryFile(ctx.store, ctx.agent.id, kind);
-      if (args.action === 'read') return current ? `${MEMORY_TITLES[kind]} (${current.length}/${MEMORY_CAPS[kind]}):\n${current}` : `${MEMORY_TITLES[kind]} is empty.`;
+      const kind = (isMemoryKind(String(args.file)) ? String(args.file) : 'notes') as MemoryKind;
+      const scope = args.scope === 'shared' ? 'shared' : 'persona';
+      if (scope === 'shared' && !isSharedBrainKind(kind)) {
+        return 'Refused: NOTES is persona-scoped only. Use scope="persona" for notes, or scope="shared" for user, taste, or lessons.';
+      }
+      const ownerId = ctx.agent.ownerId || OWNER_ID;
+      const current = scope === 'shared' && isSharedBrainKind(kind)
+        ? readSharedBrainFile(ctx.store, ownerId, kind, ctx.libraryDir)
+        : readMemoryFile(ctx.store, ctx.agent.id, kind);
+      const label = scope === 'shared' ? `Shared ${MEMORY_TITLES[kind]}` : MEMORY_TITLES[kind];
+      if (args.action === 'read') return current ? `${label} (${current.length}/${MEMORY_CAPS[kind]}):\n${current}` : `${label} is empty.`;
       const text = String(args.text || '').trim();
       if (!text) throw new Error('Pass text.');
       const next = args.action === 'replace' ? text : (current ? `${current}\n${text}` : text);
       if (next.length > MEMORY_CAPS[kind]) {
-        return `Refused: ${MEMORY_TITLES[kind]} would be ${next.length}/${MEMORY_CAPS[kind]} characters. Consolidate: merge duplicates, drop stale lines, then call replace with the shorter whole file.\nCurrent ${MEMORY_TITLES[kind]}:\n${current}`;
+        return `Refused: ${label} would be ${next.length}/${MEMORY_CAPS[kind]} characters. Consolidate: merge duplicates, drop stale lines, then call replace with the shorter whole file.\nCurrent ${label}:\n${current}`;
       }
-      writeMemoryFile(ctx.store, ctx.agent.id, kind, next);
-      return `${MEMORY_TITLES[kind]} saved (${next.length}/${MEMORY_CAPS[kind]}).`;
+      if (scope === 'shared' && isSharedBrainKind(kind)) {
+        writeSharedBrainFile(ctx.store, ownerId, kind, next, ctx.libraryDir);
+      } else {
+        writeMemoryFile(ctx.store, ctx.agent.id, kind, next);
+      }
+      return `${label} saved (${next.length}/${MEMORY_CAPS[kind]}).`;
     },
   };
 }

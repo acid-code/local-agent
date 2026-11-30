@@ -10,7 +10,7 @@ import { ImageRole } from '../components/ImageRole';
 import { PullModel } from '../components/PullModel';
 import { EmptyState, PageHeader } from '../components/ui';
 import { useUsableModels } from '../lib/models';
-import { Activity, Archive, Bot, Bug, Check, Cpu, FolderGit2, Globe, KeyRound, Palette, RefreshCw, ScrollText, Search, Server, ShieldCheck, Users, type LucideIcon, Languages } from 'lucide-react';
+import { Activity, Archive, Bot, Brain, Bug, Check, Cpu, FolderGit2, Globe, KeyRound, Palette, RefreshCw, ScrollText, Search, Server, ShieldCheck, Users, type LucideIcon, Languages } from 'lucide-react';
 import { useWorkspaces } from '../components/PersonaPanel';
 import { Face, type FaceAgent } from '../components/Face';
 import { t as tr } from '../i18n';
@@ -41,6 +41,7 @@ const SECTIONS: Def[] = [
   { id: 'language', group: 'General', label: tr('Language'), icon: Languages, blurb: tr('Interface language and Hebrew polishing.'), words: 'language hebrew עברית english rtl locale translate' },
   { id: 'system', group: 'General', label: tr('System'), icon: Cpu, blurb: tr('Models, Ollama pulls, llama-server, SearXNG web search, and image generation.'), words: 'system models ollama llama-server pull refresh searxng search url gemini image limits quota tier setup auto roles fast coder main' },
   { id: 'personas', group: 'General', label: tr('Personas'), icon: Bot, blurb: tr('Who you talk to. Edit one from the chat with its name.'), words: 'personas agents prompt instructions tools skills face voice' },
+  { id: 'brain', group: 'General', label: tr('Brain & Taste'), icon: Brain, blurb: tr('Shared USER.md, TASTE.md and LESSONS.md read by all your personas and the QA Critic.'), words: 'brain taste user lessons memory preferences quality standards' },
   { id: 'workspaces', group: 'General', label: tr('Workspaces'), icon: FolderGit2, blurb: tr('Folders and repos chats can attach.'), words: 'workspaces folders repos git clone sets' },
   { id: 'data', group: 'General', label: tr('Data'), icon: Archive, blurb: tr('Your account, backups and exports.'), words: 'backups snapshot restore export password account diagnostics' },
   { id: 'updates', group: 'General', label: tr('About & updates'), icon: RefreshCw, blurb: tr('App and server versions. Check for a new Windows app.'), words: 'about version update updates upgrade check download release installer apk windows desktop' },
@@ -52,7 +53,7 @@ const SECTIONS: Def[] = [
   { id: 'debug', group: 'Admin', owner: true, label: tr('Debug'), icon: Bug, blurb: tr('Logs, run inspector and diagnostics. Nothing leaves this machine.'), words: 'logs inspector replay tool test diagnostics' },
   { id: 'remote', group: 'Admin', owner: true, label: tr('Remote access'), icon: Globe, blurb: tr('Reach this box from your phone or laptop.'), words: 'tailscale phone lan network access cloudflare' },
 ];
-const ALIASES: Record<string, string> = { about: 'updates', version: 'updates', backups: 'data', account: 'data', models: 'system', setup: 'system', quota: 'system', images: 'system', searxng: 'system' };
+const ALIASES: Record<string, string> = { about: 'updates', version: 'updates', backups: 'data', account: 'data', models: 'system', setup: 'system', quota: 'system', images: 'system', searxng: 'system', taste: 'brain', memory: 'brain', lessons: 'brain' };
 
 /** Autosave feedback: a "Saved" tick in the header for a moment after any change lands. */
 function useSavedTick() {
@@ -163,6 +164,57 @@ function PersonasBlock() {
         </div>
       ))}
       <div className="row" style={{ marginTop: 8 }}><Link className="btn small ghost" to="/agents?new=1">{tr('New persona')}</Link><Link className="btn small ghost" to="/agents">{tr('Manage personas')}</Link></div>
+    </div>
+  );
+}
+
+interface BrainFileRow { kind: 'user' | 'taste' | 'lessons'; title: string; filename: string; cap: number; content: string }
+
+function BrainBlock() {
+  const [files, setFiles] = useState<BrainFileRow[] | null>(null);
+  const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  useEffect(() => {
+    api<{ files: BrainFileRow[] }>('/api/brain').then((data) => setFiles(data.files)).catch(() => setFiles([]));
+  }, []);
+
+  const update = (kind: BrainFileRow['kind'], content: string) => {
+    setFiles((rows) => rows?.map((row) => (row.kind === kind ? { ...row, content } : row)) ?? rows);
+    if (timers.current[kind]) clearTimeout(timers.current[kind]);
+    timers.current[kind] = setTimeout(async () => {
+      try {
+        await api(`/api/brain/${kind}`, { method: 'PUT', body: JSON.stringify({ content }) });
+        window.dispatchEvent(new Event('la:saved'));
+      } catch (error) {
+        toast(errorText(error), 'error');
+      }
+    }, 800);
+  };
+
+  if (!files) return <div className="skeleton-lines"><span /><span /></div>;
+  return (
+    <div className="card" id="brain">
+      {files.map((file) => {
+        const placeholder = file.kind === 'user'
+          ? tr('Who you are, your hardware, environment, and communication preferences')
+          : file.kind === 'taste'
+            ? tr('Quality standards the Critic checks before finishing (e.g. uncluttered UIs, verify live endpoints, release APKs only)')
+            : tr('Pitfalls and lessons captured automatically across runs');
+        return (
+          <label key={file.kind} className="field memory-field">
+            <span className="row">
+              <strong className="grow mono">{file.filename}</strong>
+              <span className={file.content.length > file.cap ? 'faint mono over' : 'faint mono'}>{file.content.length}/{file.cap}</span>
+            </span>
+            <textarea
+              rows={file.kind === 'lessons' ? 5 : 4}
+              value={file.content}
+              maxLength={file.cap}
+              placeholder={placeholder}
+              onChange={(event) => update(file.kind, event.target.value)}
+            />
+          </label>
+        );
+      })}
     </div>
   );
 }
@@ -515,6 +567,7 @@ export function Settings({ role = 'owner' }: { role?: 'owner' | 'member' }) {
           {show('language') && <Block id="language"><LanguageSettings /></Block>}
           {show('system') && <Block id="system"><SystemBlock owner={false} settings={null} /></Block>}
           {show('personas') && <Block id="personas"><PersonasBlock /></Block>}
+          {show('brain') && <Block id="brain"><BrainBlock /></Block>}
           {show('workspaces') && <Block id="workspaces"><WorkspacesBlock /></Block>}
           {show('data') && <Block id="data"><AccountCard /></Block>}
           {show('updates') && <Block id="updates"><UpdatesBlock /></Block>}
@@ -682,6 +735,7 @@ function OwnerSettings() {
           {show('language') && <Block id="language"><LanguageSettings /></Block>}
       {show('system') && <Block id="system"><SystemBlock owner settings={settings} patchSettings={patchSettings} /></Block>}
       {show('personas') && <Block id="personas"><PersonasBlock /></Block>}
+      {show('brain') && <Block id="brain"><BrainBlock /></Block>}
       {show('workspaces') && <Block id="workspaces"><WorkspacesBlock /></Block>}
       {show('data') && <Block id="data">
         <div className="card" id="backups">

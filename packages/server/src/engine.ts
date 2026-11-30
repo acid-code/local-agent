@@ -60,6 +60,7 @@ import { LONG_TASK_STEPS, MAX_TASK_ROUNDS, TASKS_HINT, completeFinalReplyTask, e
 import { EFFICIENCY_RULE, HONESTY_RULE, checkFinalReply, recoveryHint } from './recovery.js';
 import { createToolTool, loadCustomTools } from './custom-tools.js';
 import { auditDeliverables, runFastCritic } from './critic.js';
+import { distillCompletedRun } from './distill.js';
 import { ocrTool, understandImageTool, type ImageAnalysisResult, type OcrMode, type OcrResult } from './ocr.js';
 import { getLanguage, languageHint, replyLanguage, wantsCleanup } from './language.js';
 import { CITE_HINT, findContextTool, shareFileTool } from './files.js';
@@ -73,7 +74,7 @@ import type { McpAgentTool } from './mcp.js';
 import { GALLERY } from './gallery.js';
 import { disabledRules } from './rules.js';
 import { CONNECTOR_TOOLS, disabledConnectorTools } from './connectors.js';
-import { memoryBrief, memoryFileTool, projectRules, proposeSkillTool, searchChatsTool, skillNudge } from './learning.js';
+import { combinedMemory, memoryBrief, memoryFileTool, projectRules, proposeSkillTool, searchChatsTool, skillNudge } from './learning.js';
 import { cleanText, fallbackTitle, hasHebrew, isNotice, needsTitle, parseTitle, titlePrompt } from './chat-titles.js';
 import { LlamaWatch, LocalGpuGate, OLLAMA_SIDE_MAX_GIB, isLlamaServerProvider, isNonChatModel, isOllamaProvider, isUncensoredProvider, modelGiB } from './coexist.js';
 
@@ -398,7 +399,7 @@ export class Engine {
     if (!model) return null;
     const messages = this.store.listMessages(sessionId);
     const notes = agent?.memoryEnabled ? this.store.listNotes(agent.id) : [];
-    const memoryNote = agent?.memoryEnabled ? memoryBrief(this.store, agent.id) : '';
+    const memoryNote = agent?.memoryEnabled ? memoryBrief(this.store, agent.id, { ownerId: agent.ownerId || OWNER_ID, dataDir: this.libraryDir }) : '';
     const summaries = this.store.listSummaries(sessionId).map((s) => ({ id: s.id, level: s.level, content: s.content, covers: s.covers, foldedInto: s.foldedInto }));
     const compact = Boolean(
       model.local
@@ -1774,6 +1775,8 @@ export class Engine {
               userRequest: this.userText(run),
               steps: allSteps,
               draftReply: text,
+              taste: agent.memoryEnabled ? combinedMemory(this.store, agent.id, 'taste', { ownerId: agent.ownerId || OWNER_ID, dataDir: this.libraryDir }) : '',
+              lessons: agent.memoryEnabled ? combinedMemory(this.store, agent.id, 'lessons', { ownerId: agent.ownerId || OWNER_ID, dataDir: this.libraryDir }) : '',
               provider: this.providerOverride ? this.providerOverride(fast) : providerFor(fast, fastProvRow, this.fetchImpl),
               modelApiName: fast.apiName,
               signal,
@@ -2274,13 +2277,24 @@ export class Engine {
         this.bus.publish({ type: 'message', runId: run.id, message: fallback });
       }
     }
-    const cursor = { ...this.store.getRun(run.id)!.cursor, phase: 'done' as const };
-    this.store.updateRun(run.id, { cursor, status: 'completed', endedAt: now() });
-    this.checkpoint(run.id, cursor, 'Finished');
-    // Run auto-compaction in the background after marking the run done so the user never waits 5-10s after the reply lands.
+    const preCursor = { ...this.store.getRun(run.id)!.cursor, phase: 'done' as const };
+    if (process.env.VITEST) {
+      if (agent && model) await this.maybeFold(run.sessionId, agent, model).catch(() => undefined);
+      if (agent && agent.memoryEnabled && !preCursor.helperId && process.env.LA_DISTILL !== '0') {
+        await this.maybeDistill(run, agent).catch(() => undefined);
+      }
+      this.store.updateRun(run.id, { cursor: preCursor, status: 'completed', endedAt: now() });
+      this.checkpoint(run.id, preCursor, 'Finished');
+      return;
+    }
+    this.store.updateRun(run.id, { cursor: preCursor, status: 'completed', endedAt: now() });
+    this.checkpoint(run.id, preCursor, 'Finished');
+    // Run auto-compaction and post-run distillation in the background after marking the run done so the user never waits after the reply lands.
     if (agent && model) {
-      const fold = this.maybeFold(run.sessionId, agent, model).catch(() => undefined);
-      if (process.env.VITEST) await fold;
+      void this.maybeFold(run.sessionId, agent, model).catch(() => undefined);
+    }
+    if (agent && agent.memoryEnabled && !preCursor.helperId && process.env.LA_DISTILL !== '0') {
+      void this.maybeDistill(run, agent).catch(() => undefined);
     }
   }
 
@@ -2513,7 +2527,7 @@ export class Engine {
     const kbHint = hasKb ? '\n\nA knowledge base of the owner\'s documents is attached. When a question could be answered from it, call kb_search first and cite the numbered sources.' : '';
     const kbNote = hasKb ? await this.knowledgeNote(agent.id, user?.content ?? '') : '';
     // Hermes-style context: capped memory files, the project's own rule files, and a nudge to save a skill after hard tasks.
-    const memoryNote = agent.memoryEnabled ? memoryBrief(this.store, agent.id) : '';
+    const memoryNote = agent.memoryEnabled ? memoryBrief(this.store, agent.id, { ownerId: agent.ownerId || OWNER_ID, dataDir: this.libraryDir }) : '';
     const rulesNote = session ? projectRules(chatWorkspacePaths(this.store, run.sessionId, session.ownerId || OWNER_ID), disabledRules(this.store, run.sessionId)) : '';
     // Everything this persona can reach (found or not): notes about skills and teammates name what find_tools can surface.
     const offeredTools = this.tools(agent, session?.mode, run.cursor.stage, run.cursor.toolSubset, Boolean(run.cursor.helperId), run, true, cacheFriendly, compactCoding);
@@ -2806,6 +2820,56 @@ export class Engine {
     const provider = this.store.getProvider(model.providerId);
     // The uncensored llama-server prefills at ~41 t/s: a changing system prompt re-processed the whole 16K chat each turn.
     return Boolean(provider && (isLlamaServerProvider(provider) || isUncensoredProvider(provider)));
+  }
+
+  private async maybeDistill(run: RunRow, agent: Agent) {
+    const steps = this.store.listSteps(run.id);
+    const userRequest = this.userText(run);
+    const finalReply = this.store.listMessages(run.sessionId)
+      .filter((m) => m.runId === run.id && m.role === 'assistant' && m.content.trim())
+      .at(-1)?.content ?? '';
+    const fast = (!process.env.VITEST || process.env.LA_DISTILL === '1') ? this.routerModel() : undefined;
+    const fastProvRow = fast ? this.store.getProvider(fast.providerId) : null;
+    const fastProvider = fast && fastProvRow
+      ? {
+        provider: this.providerOverride ? this.providerOverride(fast) : providerFor(fast, fastProvRow, this.fetchImpl),
+        modelApiName: fast.apiName,
+      }
+      : null;
+    const res = await distillCompletedRun({
+      store: this.store,
+      agentId: agent.id,
+      ownerId: agent.ownerId || OWNER_ID,
+      dataDir: this.libraryDir,
+      runId: run.id,
+      userRequest,
+      steps,
+      finalReply,
+      fastProvider,
+    });
+    if (res.addedLessons.length > 0 || res.addedTaste.length > 0) {
+      const summary = [
+        res.addedLessons.length ? `${res.addedLessons.length} lesson(s): ${res.addedLessons.join(' | ')}` : '',
+        res.addedTaste.length ? `${res.addedTaste.length} taste rule(s): ${res.addedTaste.join(' | ')}` : '',
+      ].filter(Boolean).join(' · ');
+      this.store.addStep({
+        runId: run.id,
+        kind: 'contract',
+        name: 'distill',
+        status: 'completed',
+        input: { lessons: res.addedLessons.length, taste: res.addedTaste.length, hasToolIdea: Boolean(res.toolOpportunity) },
+        output: summary,
+        toolCallId: null,
+        turn: run.cursor.turn,
+        tokensIn: 0,
+        tokensOut: 0,
+        latencyMs: 0,
+        costUsd: 0,
+        error: null,
+        startedAt: now(),
+      });
+      this.store.addLog('info', `Run ${run.id}: distilled ${summary}`, undefined, 'engine');
+    }
   }
 
   private async maybeFold(sessionId: string, agent: Agent, model: ModelRow) {

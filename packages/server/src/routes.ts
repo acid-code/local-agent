@@ -45,7 +45,7 @@ import { secret as randomSecret } from './util.js';
 import { RULE_FILE_CAP, RULE_TOTAL_CAP, disabledRules, discoverRules, setRuleEnabled } from './rules.js';
 import { GALLERY, gallerySystemPrompt, galleryList, installGallerySkills, type GalleryPersona } from './gallery.js';
 import { connectorStateFlag, BUILTIN_CONNECTORS, RECOMMENDED_CONNECTORS, recommendedSpec, connectorEnabled, connectorReport, connectorTools, obscuraBinary, recommendedConnected, setConnectorEnabled } from './connectors.js';
-import { memoryFiles, rollbackRun, writeMemoryFile } from './learning.js';
+import { isMemoryKind, isSharedBrainKind, memoryFiles, rollbackRun, sharedBrainFiles, writeMemoryFile, writeSharedBrainFile } from './learning.js';
 import { createWorkshop, getWorkshop, listWorkshops } from './workshops.js';
 import { ACCENT_DEFAULT, FACES, accentOk, avatarPath, saveAvatar } from './avatars.js';
 import type { Bus } from './bus.js';
@@ -585,7 +585,7 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
     store.markAgentRead(agentId);
     return { session, created };
   });
-  // Capped memory files (USER, NOTES): readable and editable by the persona's owner.
+  // Capped memory files (USER, TASTE, LESSONS, NOTES): readable and editable by the persona's owner.
   app.get('/api/agents/:id/memory-files', async (req) => {
     const id = (req.params as { id: string }).id;
     mustOwn(store, req, 'agent', id, 'Persona not found.');
@@ -594,10 +594,19 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
   app.put('/api/agents/:id/memory-files/:kind', async (req) => {
     const { id, kind } = req.params as { id: string; kind: string };
     mustOwn(store, req, 'agent', id, 'Persona not found.');
-    if (kind !== 'user' && kind !== 'notes') throw http(404, 'No such memory file.');
+    if (!isMemoryKind(kind)) throw http(404, 'No such memory file.');
     const body = parse(z.object({ content: z.string().max(10_000) }), req.body);
     writeMemoryFile(store, id, kind, body.content);
     return { files: memoryFiles(store, id) };
+  });
+  // Shared account-wide Brain files (USER.md, TASTE.md, LESSONS.md), mirrored to dataDir/brain/ for the owner.
+  app.get('/api/brain', async (req) => ({ files: sharedBrainFiles(store, me(req), config.dataDir) }));
+  app.put('/api/brain/:kind', async (req) => {
+    const { kind } = req.params as { kind: string };
+    if (!isSharedBrainKind(kind)) throw http(404, 'No such brain file.');
+    const body = parse(z.object({ content: z.string().max(10_000) }), req.body);
+    writeSharedBrainFile(store, me(req), kind, body.content, config.dataDir);
+    return { files: sharedBrainFiles(store, me(req), config.dataDir) };
   });
   app.post('/api/agents/:id/read', async (req) => {
     mustOwn(store, req, 'agent', (req.params as { id: string }).id, 'Persona not found.');

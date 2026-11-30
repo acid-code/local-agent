@@ -1707,4 +1707,13 @@ export const he: Record<string, string> = {
   "Test action clicked: Deny": "נלחץ כפתור בדיקה: דחה",
   "Test approval buttons": "בדיקת כפתורי אישור",
   "Test approval buttons right from Windows Action Center.": "בדיקת כפתורי אישור ישירות ממרכז ההתראות של Windows.",
+  "About you: preferences, environment": "עליך: העדפות וסביבת עבודה",
+  "Brain & Taste": "מוח והעדפות איכות",
+  "Persona-specific capped files (USER, TASTE, LESSONS, NOTES) merged with your shared Brain & Taste settings.": "קבצי זיכרון מוגבלי אורך של הפרסונה (USER, TASTE, LESSONS, NOTES) הממוזגים עם הגדרות המוח וההעדפות המשותפות שלך.",
+  "Pitfalls & fixes captured from past runs": "תקלות ותיקונים שנלמדו מהרצות קודמות",
+  "Pitfalls and lessons captured automatically across runs": "תקלות ותובנות שנשמרות אוטומטית מהרצות קודמות",
+  "Quality bar, UI & engineering standards": "רף איכות, עיצוב ממשק וסטנדרטים הנדסיים",
+  "Quality standards the Critic checks before finishing (e.g. uncluttered UIs, verify live endpoints, release APKs only)": "סטנדרטים שהמבקר בודק לפני סיום (למשל: ממשק נקי, בדיקת כתובות חיות, רק APK ריליס חתום)",
+  "Shared USER.md, TASTE.md and LESSONS.md read by all your personas and the QA Critic.": "קובצי USER.md, TASTE.md ו-LESSONS.md משותפים שנקראים על ידי כל הפרסונות ועל ידי מבקר האיכות.",
+  "Who you are, your hardware, environment, and communication preferences": "מי אתה, החומרה שלך, סביבת העבודה והעדפות התקשורת",
 };

@@ -68,7 +68,7 @@ export function auditDeliverables(steps: Pick<StepRow, 'kind' | 'name' | 'status
   return { verdict, score, blockers, warnings, source: 'deterministic', efficiencyNote };
 }
 
-function buildCriticDigest(userRequest: string, steps: StepRow[], draftReply: string): string {
+function buildCriticDigest(userRequest: string, steps: StepRow[], draftReply: string, taste?: string, lessons?: string): string {
   const done = steps.filter((s) => s.kind === 'tool' && s.status === 'completed');
   const edited = done
     .filter((s) => ['write_file', 'create_file', 'apply_patch', 'edit_file'].includes(s.name))
@@ -88,11 +88,13 @@ function buildCriticDigest(userRequest: string, steps: StepRow[], draftReply: st
     .map((s) => String(s.output ?? '').slice(0, 120));
   return [
     `USER REQUEST:\n${userRequest.slice(0, 400)}`,
+    taste?.trim() ? `USER QUALITY STANDARDS (TASTE):\n${taste.trim().slice(0, 700)}` : '',
+    lessons?.trim() ? `KNOWN PITFALLS (LESSONS):\n${lessons.trim().slice(0, 700)}` : '',
     edited.length ? `EDITED FILES:\n${[...new Set(edited)].slice(0, 12).join(', ')}` : '',
     shells.length ? `RECENT COMMANDS:\n${shells.join('\n')}` : '',
     shared.length ? `SHARED FILES:\n${shared.join('\n')}` : '',
     `DRAFT REPLY:\n${draftReply.slice(0, 900)}`,
-  ].filter(Boolean).join('\n\n').slice(0, 2600);
+  ].filter(Boolean).join('\n\n').slice(0, 3200);
 }
 
 /** Parse strict JSON verdict from fast critic output; returns null if malformed. */
@@ -117,11 +119,13 @@ export async function runFastCritic(opts: {
   userRequest: string;
   steps: StepRow[];
   draftReply: string;
+  taste?: string;
+  lessons?: string;
   provider: ModelProvider;
   modelApiName: string;
   signal?: AbortSignal;
 }): Promise<CriticResult> {
-  const digest = buildCriticDigest(opts.userRequest, opts.steps, opts.draftReply);
+  const digest = buildCriticDigest(opts.userRequest, opts.steps, opts.draftReply, opts.taste, opts.lessons);
   const timeout = opts.signal
     ? AbortSignal.any([opts.signal, AbortSignal.timeout(15_000)])
     : AbortSignal.timeout(15_000);
@@ -135,7 +139,7 @@ export async function runFastCritic(opts: {
       messages: [
         {
           role: 'system',
-          content: 'You are a strict QA reviewer checking an AI engineer run before it reaches the user. Respond ONLY with valid JSON: {"verdict":"pass"|"revise","score":1-10,"blockers":[],"warnings":[]}. Only return verdict="revise" with concrete blockers for real functional failures, untested broken builds/commands, missing user requirements, or unverified claims. Never nitpick formatting, prose style, or minor extras.',
+          content: 'You are a strict QA reviewer checking an AI engineer run before it reaches the user. Respond ONLY with valid JSON: {"verdict":"pass"|"revise","score":1-10,"blockers":[],"warnings":[]}. Only return verdict="revise" with concrete blockers for real functional failures, untested broken builds/commands, missing user requirements, violations of explicit USER QUALITY STANDARDS (TASTE) or KNOWN PITFALLS (LESSONS), or unverified claims. Never nitpick formatting, prose style, or minor extras.',
         },
         { role: 'user', content: digest },
       ],
