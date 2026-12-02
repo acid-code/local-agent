@@ -58,6 +58,35 @@ export function stripQuotedStrings(command: string): string {
   return out;
 }
 
+/** Drop body and closing delimiter lines of shell heredocs (`<<EOF ... EOF`, `<<- 'EOF' ...`) so inline scripts are not parsed as shell syntax. */
+export function stripHeredocBodies(command: string): string {
+  if (!command.includes('<<')) return command;
+  const lines = command.split('\n');
+  const out: string[] = [];
+  let delim: string | null = null;
+  let stripTabs = false;
+  for (const line of lines) {
+    if (delim !== null) {
+      const candidate = stripTabs ? line.replace(/^\t+/, '') : line;
+      if (candidate.trimEnd() === delim) {
+        delim = null;
+        stripTabs = false;
+      }
+      continue;
+    }
+    out.push(line);
+    const unquotedLine = stripQuotedStrings(line);
+    if (/(^|[^<])<<([^<]|$)/.test(unquotedLine)) {
+      const m = /(?:^|[^<])<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|\\?([A-Za-z_][A-Za-z0-9_]*))/.exec(line);
+      if (m) {
+        stripTabs = m[1] === '-';
+        delim = m[2] ?? m[3] ?? m[4] ?? null;
+      }
+    }
+  }
+  return out.join('\n');
+}
+
 /** Drop 2>/dev/null, >/dev/null, &>/dev/null and 2>&1 so they are not treated as file writes. */
 export function withoutHarmlessRedirects(command: string): string {
   return command.replace(HARMLESS_REDIRECTS, ' ');
@@ -65,12 +94,12 @@ export function withoutHarmlessRedirects(command: string): string {
 
 /** True only when an unquoted shell output redirect (> or >>) outside harmless /dev/null & stream merges exists. */
 export function hasShellRedirect(command: string): boolean {
-  return /(^|[^&=])>{1,2}/.test(stripQuotedStrings(withoutHarmlessRedirects(command)));
+  return /(^|[^&=])>{1,2}/.test(stripQuotedStrings(withoutHarmlessRedirects(stripHeredocBodies(command))));
 }
 
 export function assessCommand(command: string): CommandAssessment {
   if (BLOCKED.some((pattern) => pattern.test(command))) return 'blocked';
-  const cleaned = withoutHarmlessRedirects(command);
+  const cleaned = withoutHarmlessRedirects(stripHeredocBodies(command));
   if (hasShellRedirect(command) || MUTATING.some((pattern) => pattern.test(cleaned))) return 'mutating';
   return 'ok';
 }

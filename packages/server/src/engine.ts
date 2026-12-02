@@ -40,7 +40,7 @@ import { computePrefillSnapshot, countGeminiTokens, maxTokensFor, ollamaNumCtx, 
 import type { Settings } from './settings.js';
 import { CODING_TOOLS, detectCodingClis, readPlan, replacePlan } from './coding.js';
 import { formatCitations, searchKnowledge } from './kb.js';
-import { kbSearchTool, loadSkillTool, setFocusTool, toolsFor, type Tool, type ToolContext } from './tools.js';
+import { isSandboxedShellContext, kbSearchTool, loadSkillTool, setFocusTool, toolsFor, type Tool, type ToolContext } from './tools.js';
 import { COMPACT_CODING_TOOLS, CORE_TOOLS, LEAN_MIN_TOOLS, SEED_TOOLS, STABLE_FULL_MENU_MAX, findToolsTool, leanMenuEnabled, rankTools } from './toolsearch.js';
 import { buildNativeToolManifest, enrichToolError, shellWorkaroundTip, suggestClosestTools, validateAndCoerceToolArgs } from './tool-guidance.js';
 import { routeToolsWithFastModel } from './tool-router.js';
@@ -2149,7 +2149,9 @@ export class Engine {
         }
       }
       let reason = tool.approval(args, toolContext);
-      const risk = riskOf(call.name, args, reason);
+      const risk = riskOf(call.name, args, reason, {
+        sandboxed: call.name === 'shell' && isSandboxedShellContext(args, toolContext),
+      });
       const mode: ApprovalMode = limits.approvalMode ?? settings.approvalMode ?? (settings.approvalForDestructive ? 'balanced' : 'autonomous');
       if (needsApproval(risk.tier, reason, mode)) reason = `[${risk.tier} risk] ${reason ?? risk.why}`;
       else {

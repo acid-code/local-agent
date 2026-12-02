@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { assessCommand, isBlockedUrl, resolveInside, type WorkPhase } from '@local-agent/shared';
+import { assessCommand, isBlockedUrl, isInside, resolveInside, riskOf, type WorkPhase } from '@local-agent/shared';
 import { formatCitations, searchKnowledge } from './kb.js';
 import { loadSkill } from './skills.js';
 import { lineDiff } from './coding.js';
@@ -313,6 +313,22 @@ async function writeWorkspaceTarget(args: Record<string, unknown>, ctx: ToolCont
     : `${verb} ${labelRel} (${next.length} bytes).${diag}`;
 }
 
+/** True when a shell call will run inside a Docker container (workbench or ephemeral) scoped to the workspace/projects. */
+export function isSandboxedShellContext(args: Record<string, unknown>, ctx?: ToolContext): boolean {
+  if (!ctx || ctx.sandbox === 'host' || !ctx.docker?.available()) return false;
+  const command = String(args.command || '');
+  let cwd: string;
+  try {
+    cwd = (ctx.roots?.length ?? 0) > 0
+      ? projectPath(ctx.roots!, args.cwd ? String(args.cwd) : undefined, ctx.workspace, command, 'cwd')
+      : ctx.workspace;
+  } catch {
+    return false;
+  }
+  if (ctx.workbench) return ctx.workbench.containerPath(cwd) !== null;
+  return isInside(ctx.workspace, cwd);
+}
+
 export const BUILTIN_TOOLS: Tool[] = [
   {
     name: 'create_file',
@@ -441,11 +457,12 @@ export const BUILTIN_TOOLS: Tool[] = [
       why: { type: 'string', description: 'Optional 3-8 word intent shown in the step log.' },
     }, ['command']),
     mutates: (args) => assessCommand(String(args.command || '')) !== 'ok',
-    approval: (args) => {
+    approval: (args, ctx) => {
       const command = String(args.command || '');
       const assessment = assessCommand(command);
       if (assessment === 'blocked') return null;
       if (/\bapt(-get)?\s+install\b/i.test(command)) return `Installs system packages in the shared workbench (affects all personas): ${command.slice(0, 180)}`;
+      if (isSandboxedShellContext(args, ctx) && riskOf('shell', args, null, { sandboxed: true }).tier === 'low') return null;
       if (assessment === 'mutating') return `Shell command looks destructive: ${command.slice(0, 180)}`;
       return null;
     },
