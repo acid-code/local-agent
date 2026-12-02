@@ -130,6 +130,14 @@ export class Vault {
     return env;
   }
 
+  /** Sorted unique names (never values) of vault secrets injected into `shell` for this agent. */
+  envNamesFor(agentId: string): string[] {
+    const rows = this.store.db.prepare(`SELECT DISTINCT name FROM secrets WHERE revoked_at IS NULL AND (
+      scope = 'global' OR (scope = 'agent' AND scope_id = ?)
+    ) ORDER BY name ASC`).all(agentId) as { name: string }[];
+    return rows.map((row) => String(row.name)).filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+  }
+
   /** Secrets typed into an MCP server's form: only that server's container gets them, never a model. */
   mcpEnv(serverId: string): Record<string, string> {
     const rows = this.store.db.prepare(`SELECT * FROM secrets WHERE revoked_at IS NULL AND scope = 'mcp' AND scope_id = ?`).all(serverId) as Record<string, unknown>[];

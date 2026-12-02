@@ -2671,12 +2671,16 @@ export class Engine {
     const fencedHint = compactCoding ? `\n\n${FENCED_EDIT_HINT}` : '';
     const todayIso = (run.startedAt || new Date().toISOString()).slice(0, 10);
     const dateNote = `\n\nCurrent date: ${todayIso} (current year is ${todayIso.slice(0, 4)}; use ${todayIso.slice(0, 4)} when searching for current news, models, prices, or releases).`;
+    const secretNames = agent.ownerId === OWNER_ID ? this.vault.envNamesFor(agent.id) : [];
+    const vaultNote = secretNames.length
+      ? `\n\nVault secrets already injected in shell env ($NAME / os.environ['NAME']): ${secretNames.join(', ')}. Never echo/print their values ([redacted] in shell output confirms the secret IS set) and never search disk/ps/localhost for a vault service — reference $NAME directly in commands/code. If you need a credential NOT in this list, call request_secret({ name, reason }) so the owner can store it securely (never ask the owner to paste keys/private keys in chat).`
+      : '';
     // llama-server reuses the longest cached prompt prefix, and the hybrid Qwen3.6 cannot roll back into the middle of
     // it. Keep static persona rules & capabilities at the very front, semi-static repo docs/index next, and volatile
     // memory/date notes at the tail so prefix hits stay high across days and memory edits.
     const system = cacheFriendly
-      ? `${agent.systemPrompt}${teamNote}${searchFirstNote}${kbHint}${citeHint}${HONESTY_RULE}${EFFICIENCY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${languageNote}${rulesNote}${sharedRepoNote}${memoryNote}${dateNote}`
-      : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${compactManifest}${routerNote}${rulesNote}${memoryNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${EFFICIENCY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
+      ? `${agent.systemPrompt}${teamNote}${searchFirstNote}${kbHint}${citeHint}${HONESTY_RULE}${EFFICIENCY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${languageNote}${rulesNote}${sharedRepoNote}${memoryNote}${vaultNote}${dateNote}`
+      : `${agent.systemPrompt}${dateNote}${sharedRepoNote}${chatWorkspaces}${compactManifest}${routerNote}${rulesNote}${memoryNote}${vaultNote}${teamNote}${searchFirstNote}${stageNote}${roleNote}${kbHint}${citeHint}${HONESTY_RULE}${EFFICIENCY_RULE}${run.cursor.helperId ? '' : TASKS_HINT}${fencedHint}${nudge}${languageNote}${recoveryNote}`;
     const preambleGuess = `${system}\n${notes.map((note) => note.content).join('\n')}`;
     if (model.providerId === 'prov_gemini' && estimateTokens(preambleGuess, 'gemini') > budget * 0.75) {
       const key = process.env.GEMINI_API_KEY;
@@ -3745,7 +3749,7 @@ export class Engine {
     if (!agent) return false;
     const existing = this.vault.active(name, agent.id);
     if (existing) {
-      this.persistTool(run, call, `Handle ${existing.handle} is available. It is injected as an environment variable at runtime. Do not ask for or print the value.`, 'completed');
+      this.persistTool(run, call, `Handle ${existing.handle} is available and already injected in shell as $${existing.name} / os.environ["${existing.name}"]. Use $${existing.name} directly in commands/code (never print it; [redacted] in shell output confirms it is set).`, 'completed');
       return true;
     }
     const request = this.vault.createRequest({
@@ -3758,7 +3762,7 @@ export class Engine {
     const decision = await this.waitSecret(request.id, run.id, signal);
     this.store.updateRun(run.id, { status: 'running' });
     const handle = decision === 'provided' ? this.vault.active(name, agent.id)?.handle : null;
-    this.persistTool(run, call, handle ? `Handle ${handle} is now available. Do not print it.` : 'The owner did not provide that secret.', decision === 'provided' ? 'completed' : 'skipped');
+    this.persistTool(run, call, handle ? `Handle ${handle} is now available and automatically injected in shell as $${request.name} / os.environ["${request.name}"]. Use it directly (do not print it).` : 'The owner did not provide that secret.', decision === 'provided' ? 'completed' : 'skipped');
     return true;
   }
 

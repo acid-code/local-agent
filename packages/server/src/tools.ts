@@ -448,7 +448,7 @@ export const BUILTIN_TOOLS: Tool[] = [
   },
   {
     name: 'shell',
-    description: 'Run a shell command (hard limit: 4,000 characters; 64 KB captured output). Runs in the shared workbench container (Debian, node 22, python3, git). Owner vault secrets are injected automatically as env vars ($SECRET_NAME / os.environ) — never search disk or ps for a vault process; call request_secret if a needed key is missing. Never embed large files or heredocs (cat << EOF) in shell — use write_file (with append=true for chunks) or apply_patch, then run short commands.',
+    description: 'Run a shell command (hard limit: 4,000 characters; 64 KB captured output). Runs in the shared workbench container (Debian, node 22, python3, git). Owner vault secrets are injected automatically as env vars ($SECRET_NAME / os.environ — [redacted] in output means the secret IS set); never search disk or ps for a vault process and call request_secret if a needed key is missing. Never embed large files or heredocs (cat << EOF) in shell — use write_file (with append=true for chunks) or apply_patch, then run short commands.',
     parameters: obj({
       command: { type: 'string' },
       cwd: { type: 'string', description: 'Project label (e.g. "local-agent") or "workspace". Your command already starts in that project root — do not cd into /data/repos/....' },

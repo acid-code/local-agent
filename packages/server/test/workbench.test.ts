@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import type { ChatMessage } from '@local-agent/shared';
 import { riskOf } from '@local-agent/shared';
+import { buildApp } from '../src/app.js';
+import type { ModelProvider } from '../src/providers.js';
 import { GiB, MemoryBudget, type MemoryProbe } from '../src/memory.js';
 import {
   WORKBENCH_CACHE_VOLUMES,
@@ -439,5 +442,64 @@ describe('shared workbench', () => {
     const envScopedAgent = vault.envFor('agt_1', 'run:2');
     expect(envScopedAgent.POLYMARKET_KEY).toBe('agent-override');
     expect(envScopedAgent.POLYMARKET_API_KEY).toBe('valid-key');
+  });
+
+  it('Vault.envNamesFor lists sorted active global + agent names only and buildPrompt exposes names (never values) to owner agents only', async () => {
+    const store = new Store(':memory:');
+    const vault = new Vault(store, Buffer.alloc(32, 7));
+    vault.put({ name: 'POLYMARKET_SIGNER_ADDRESS', value: '0xsecretval1', scope: 'global', actor: 'owner' });
+    vault.put({ name: 'POLYMARKET_API_KEY', value: 'secret-api-999', scope: 'global', actor: 'owner' });
+    const rev = vault.put({ name: 'REVOKED_KEY', value: 'gone', scope: 'global', actor: 'owner' });
+    vault.revoke(rev.id, 'owner');
+    vault.put({ name: 'MCP_ONLY', value: 'mcp-secret', scope: 'mcp', scopeId: 'mcp_1', actor: 'owner' });
+    vault.put({ name: 'LA_VPN_WG_CONF', value: 'vpn-secret', scope: 'vpn', actor: 'owner' });
+    vault.put({ name: 'OTHER_AGENT_KEY', value: 'other', scope: 'agent', scopeId: 'agt_other', actor: 'owner' });
+    vault.put({ name: 'MY_AGENT_KEY', value: 'mine', scope: 'agent', scopeId: 'agt_1', actor: 'owner' });
+
+    expect(vault.envNamesFor('agt_1')).toEqual(['MY_AGENT_KEY', 'POLYMARKET_API_KEY', 'POLYMARKET_SIGNER_ADDRESS']);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-vault-prompt-'));
+    try {
+      const seenPrompts: string[] = [];
+      const provider: ModelProvider = {
+        async *complete(req: { messages: ChatMessage[] }) {
+          seenPrompts.push(String(req.messages[0]?.content ?? ''));
+          yield { type: 'token', text: 'ok' };
+          yield { type: 'done', finishReason: 'stop', usage: { inputTokens: 5, outputTokens: 2 } };
+        },
+      };
+      const built = await buildApp({ dataDir: dir, startScheduler: false, serveWeb: false, providerOverride: () => provider });
+      const res = await built.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'asaf', password: ['fixture', 'owner', '11'].join('-') } });
+      const cookies = { la_session: res.cookies.find((item) => item.name === 'la_session')!.value };
+      built.vault.put({ name: 'POLYMARKET_API_KEY', value: 'pm-super-secret-value', scope: 'global', actor: 'owner' });
+      built.vault.put({ name: 'POLYMARKET_SIGNER_ADDRESS', value: '0x9999deadbeef', scope: 'global', actor: 'owner' });
+
+      const ownerAgent = (await built.app.inject({
+        method: 'POST', url: '/api/agents', cookies,
+        payload: { name: 'OwnerBot', systemPrompt: 'help', toolAllowlist: ['shell'], modelId: 'model_rehearsal' },
+      })).json().agent as { id: string; ownerId: string };
+      const ownerSession = built.store.createSession({ agentId: ownerAgent.id, ownerId: ownerAgent.ownerId });
+      const r1 = await built.engine.startTurn({ sessionId: ownerSession.id, agentId: ownerAgent.id, content: 'hello' });
+      for (let i = 0; i < 100 && built.store.getRun(r1.id)?.status === 'running'; i += 1) await new Promise((r) => setTimeout(r, 20));
+      expect(seenPrompts[0]).toContain('POLYMARKET_API_KEY, POLYMARKET_SIGNER_ADDRESS');
+      expect(seenPrompts[0]).toContain('request_secret');
+      expect(seenPrompts[0]).not.toContain('pm-super-secret-value');
+      expect(seenPrompts[0]).not.toContain('0x9999deadbeef');
+
+      // Non-owner member agent never sees owner vault secret names
+      const memberAgent = built.store.createAgent({
+        name: 'MemberBot', description: '', systemPrompt: 'help', toolAllowlist: ['shell'],
+        workspacePath: path.join(dir, 'member-ws'), ownerId: 'usr_member_2', modelId: 'model_rehearsal',
+      });
+      const memberSession = built.store.createSession({ agentId: memberAgent.id, ownerId: 'usr_member_2' });
+      const r2 = await built.engine.startTurn({ sessionId: memberSession.id, agentId: memberAgent.id, content: 'hello' });
+      for (let i = 0; i < 100 && built.store.getRun(r2.id)?.status === 'running'; i += 1) await new Promise((r) => setTimeout(r, 20));
+      expect(seenPrompts[1]).not.toContain('POLYMARKET_API_KEY');
+      expect(seenPrompts[1]).not.toContain('POLYMARKET_SIGNER_ADDRESS');
+
+      await built.app.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
