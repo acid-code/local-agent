@@ -121,6 +121,22 @@ export function extractDeterministicLessons(steps: StepLike[]): DistillCandidate
   return { lessons: lessons.slice(0, 2), taste: [], toolOpportunity, source: 'deterministic' };
 }
 
+const PLACEHOLDER_RE = /^(?:none|null|n\/?a|nothing|none needed|no (?:new )?(?:lessons?|taste|tool opportunity))\.?$/i;
+
+function extractStringItem(raw: unknown, maxLen: number): string {
+  if (typeof raw === 'string') {
+    const cleaned = cleanLine(raw, maxLen);
+    if (!cleaned || cleaned.includes('[object Object]') || PLACEHOLDER_RE.test(cleaned)) return '';
+    return cleaned;
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { text?: unknown; lesson?: unknown; rule?: unknown; summary?: unknown; message?: unknown; description?: unknown };
+    const picked = obj.text ?? obj.lesson ?? obj.rule ?? obj.summary ?? obj.message ?? obj.description;
+    if (typeof picked === 'string') return extractStringItem(picked, maxLen);
+  }
+  return '';
+}
+
 /** Parse strict JSON distillation output; returns null if malformed. */
 export function parseDistillJson(raw: string): Omit<DistillCandidate, 'source'> | null {
   const match = raw.match(/\{[\s\S]*\}/);
@@ -132,12 +148,12 @@ export function parseDistillJson(raw: string): Omit<DistillCandidate, 'source'> 
       toolOpportunity?: unknown;
     };
     const lessons = Array.isArray(parsed.lessons)
-      ? parsed.lessons.map((x) => cleanLine(String(x ?? ''), 160)).filter(Boolean).slice(0, 2)
+      ? parsed.lessons.map((x) => extractStringItem(x, 160)).filter(Boolean).slice(0, 2)
       : [];
     const taste = Array.isArray(parsed.taste)
-      ? parsed.taste.map((x) => cleanLine(String(x ?? ''), 140)).filter(Boolean).slice(0, 1)
+      ? parsed.taste.map((x) => extractStringItem(x, 140)).filter(Boolean).slice(0, 1)
       : [];
-    const rawOpp = typeof parsed.toolOpportunity === 'string' ? cleanLine(parsed.toolOpportunity, 160) : '';
+    const rawOpp = extractStringItem(parsed.toolOpportunity, 160);
     return {
       lessons,
       taste,
@@ -262,7 +278,7 @@ export function mergeBrainBullets(
   const added: string[] = [];
 
   for (const raw of additions) {
-    const cleaned = cleanLine(raw, Math.max(40, cap - 16));
+    const cleaned = extractStringItem(raw, Math.max(40, cap - 16));
     if (!cleaned) continue;
     if (lines.some((line) => isNearDuplicate(line, cleaned)) || added.some((item) => isNearDuplicate(item, cleaned))) {
       continue;

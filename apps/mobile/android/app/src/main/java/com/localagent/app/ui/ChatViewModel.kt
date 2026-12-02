@@ -1,12 +1,15 @@
 package com.localagent.app.ui
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.localagent.app.data.AudioPlayer
 import com.localagent.app.data.LocalAgentClient
 import com.localagent.app.model.*
 import com.localagent.app.approvals.ApprovalNotifier
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.sse.EventSource
 import org.json.JSONObject
 import com.localagent.app.live.LiveSync
@@ -61,6 +65,8 @@ data class AppUiState(
     val tab: AppTab = AppTab.Chat,
     val breakdown: ContextBreakdown? = null,
     val draft: String = "",
+    val attachments: List<RemoteFile> = emptyList(),
+    val uploadingFiles: Boolean = false,
     val speakingId: String? = null,
     val voiceMode: Boolean = false,
     val snackbar: String? = null,
@@ -380,10 +386,69 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun removeAttachment(id: String) {
+        _ui.update { state -> state.copy(attachments = state.attachments.filterNot { it.id == id }) }
+    }
+
+    fun uploadAttachments(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _ui.update { it.copy(uploadingFiles = true) }
+            try {
+                val session = _ui.value.currentSession ?: runCatching {
+                    client.createSession(_ui.value.activePersona?.id)
+                }.getOrNull()?.also { created ->
+                    _ui.update { it.copy(currentSession = created) }
+                }
+                val resolver = getApplication<Application>().contentResolver
+                val uploaded = mutableListOf<RemoteFile>()
+                for (uri in uris) {
+                    val name = withContext(Dispatchers.IO) {
+                        var display = ""
+                        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0 && c.moveToFirst()) display = c.getString(idx).orEmpty()
+                        }
+                        display.ifBlank { uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "upload.bin" } ?: "upload.bin" }
+                    }
+                    val bytes = withContext(Dispatchers.IO) {
+                        resolver.openInputStream(uri)?.use { it.readBytes() }
+                    }
+                    if (bytes == null || bytes.isEmpty()) {
+                        _ui.update { it.copy(snackbar = "Could not read $name") }
+                        continue
+                    }
+                    if (bytes.size > 50 * 1024 * 1024) {
+                        _ui.update { it.copy(snackbar = "$name is over the 50 MB upload limit") }
+                        continue
+                    }
+                    runCatching { client.uploadFile(name, bytes, session?.id) }
+                        .onSuccess { uploaded += it }
+                        .onFailure { err ->
+                            _ui.update { it.copy(snackbar = err.message ?: "Failed to upload $name") }
+                        }
+                }
+                if (uploaded.isNotEmpty()) {
+                    _ui.update { state ->
+                        val seen = state.attachments.map { it.id }.toSet()
+                        state.copy(attachments = state.attachments + uploaded.filterNot { it.id in seen })
+                    }
+                }
+            } finally {
+                _ui.update { it.copy(uploadingFiles = false) }
+            }
+        }
+    }
+
     fun sendCurrentMessage() {
         val text = _ui.value.draft.trim()
-        if (text.isBlank()) return
+        val files = _ui.value.attachments
+        if (text.isBlank() && files.isEmpty()) return
         if (_ui.value.isStreaming) {
+            if (text.isBlank()) {
+                _ui.update { it.copy(snackbar = "Type a steering note to guide the active run.") }
+                return
+            }
             val activeId = _ui.value.activeRunId
             if (activeId.isNullOrBlank()) {
                 _ui.update { it.copy(snackbar = "A reply is still starting. Wait a moment or tap Stop.") }
@@ -418,11 +483,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 client.createSession(_ui.value.activePersona?.id)
             }.getOrNull() ?: return@launch
 
-            val optimistic = ChatMessage(id = "local_${System.currentTimeMillis()}", role = "user", content = text, agentId = session.agentId)
+            val baseText = text.ifBlank { "Attached ${files.joinToString(", ") { it.name }}" }
+            val missingTags = files.filter { "[file:${it.id}]" !in baseText }.joinToString(" ") { "[file:${it.id}]" }
+            val fullContent = if (missingTags.isNotEmpty()) "$baseText\n$missingTags" else baseText
+
+            val optimistic = ChatMessage(id = "local_${System.currentTimeMillis()}", role = "user", content = fullContent, agentId = session.agentId)
             _ui.update {
                 it.copy(
                     currentSession = session,
                     draft = "",
+                    attachments = emptyList(),
                     runError = null,
                     streamingText = "",
                     streamingThinking = "",
@@ -431,7 +501,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     messages = it.messages + optimistic,
                 )
             }
-            runCatching { client.sendMessage(session.id, text, session.agentId) }
+            runCatching { client.sendMessage(session.id, fullContent, session.agentId, files) }
                 .onSuccess { runId ->
                     _ui.update { it.copy(activeRunId = runId, runStatus = "running") }
                     attachStream(runId)
@@ -441,6 +511,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     _ui.update {
                         it.copy(
                             draft = text,
+                            attachments = files,
                             messages = it.messages.filterNot { m -> m.id == optimistic.id },
                             snackbar = err.message ?: "Could not send message",
                         )

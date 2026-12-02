@@ -1,5 +1,7 @@
 package com.localagent.app.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -403,13 +405,21 @@ private fun ChatScreen(state: AppUiState, vm: ChatViewModel, onVoiceDictation: (
 
             state.breakdown?.let { bd -> MobileContextNudge(percent = bd.percent, onCompact = vm::compactCurrentChat, onHandoff = vm::handoffCurrentChat) }
 
+            val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+                if (uris.isNotEmpty()) vm.uploadAttachments(uris)
+            }
+
             ComposerBar(
                 draft = state.draft,
                 isStreaming = state.isStreaming,
+                attachments = state.attachments,
+                uploadingFiles = state.uploadingFiles,
                 onDraftChange = vm::setDraft,
                 onSend = vm::sendCurrentMessage,
                 onStop = { vm.controlRun("stop") },
                 onVoice = onVoiceDictation,
+                onAttach = { filePicker.launch(arrayOf("*/*")) },
+                onRemoveAttachment = vm::removeAttachment,
             )
         }
     }

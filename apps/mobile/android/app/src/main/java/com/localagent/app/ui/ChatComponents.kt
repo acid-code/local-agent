@@ -307,69 +307,125 @@ fun MemoryWaitCard(wait: WaitState, onRecheck: () -> Unit, onForce: () -> Unit, 
 fun ComposerBar(
     draft: String,
     isStreaming: Boolean,
+    attachments: List<RemoteFile> = emptyList(),
+    uploadingFiles: Boolean = false,
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
     onVoice: () -> Unit,
+    onAttach: () -> Unit = {},
+    onRemoveAttachment: (String) -> Unit = {},
 ) {
     val scheme = MaterialTheme.colorScheme
     Surface(color = scheme.background, modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
-        Surface(
-            color = scheme.surface,
-            shape = RoundedCornerShape(22.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, scheme.outline),
-            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
-        ) {
-            Row(
-                Modifier.padding(start = 2.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                IconButton(onClick = onVoice, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Default.Mic, contentDescription = "Voice input", tint = scheme.onSurfaceVariant)
-                }
-                BasicTextField(
-                    value = draft,
-                    onValueChange = onDraftChange,
-                    maxLines = 6,
-                    textStyle = MaterialTheme.typography.bodyLarge.merge(TextStyle(color = scheme.onSurface)),
-                    cursorBrush = SolidColor(scheme.tertiary),
-                    modifier = Modifier.weight(1f).heightIn(min = 44.dp).padding(vertical = 10.dp, horizontal = 4.dp),
-                    decorationBox = { inner ->
-                        Box(contentAlignment = Alignment.CenterStart) {
-                            if (draft.isEmpty()) {
-                                Text(
-                                    if (isStreaming) "Steer without stopping…" else "Message",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = scheme.onSurfaceVariant,
+        Column(modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 8.dp)) {
+            if (attachments.isNotEmpty() || uploadingFiles) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (uploadingFiles) {
+                        Surface(
+                            color = scheme.surfaceVariant,
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp, color = scheme.tertiary)
+                                Text("Uploading…", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    attachments.forEach { file ->
+                        Surface(
+                            color = scheme.surfaceVariant,
+                            shape = RoundedCornerShape(999.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, scheme.outline),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.Default.InsertDriveFile, contentDescription = null, modifier = Modifier.size(13.dp), tint = scheme.onSurfaceVariant)
+                                Text(file.name, style = MaterialTheme.typography.labelSmall, color = scheme.onSurface, maxLines = 1)
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Remove ${file.name}",
+                                    tint = scheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp).clickable { onRemoveAttachment(file.id) },
                                 )
                             }
-                            inner()
                         }
-                    },
-                )
-                if (isStreaming) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (draft.isNotBlank()) {
-                            FilledIconButton(
-                                onClick = onSend,
-                                modifier = Modifier.size(40.dp),
-                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = scheme.tertiary, contentColor = scheme.onTertiary),
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Steer", modifier = Modifier.size(18.dp))
-                            }
-                        }
-                        FilledIconButton(
-                            onClick = onStop,
-                            modifier = Modifier.size(40.dp),
-                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = scheme.error),
-                        ) { Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(18.dp)) }
                     }
-                } else {
-                    FilledIconButton(
-                        onClick = onSend, enabled = draft.isNotBlank(), modifier = Modifier.size(40.dp),
-                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = scheme.tertiary, contentColor = scheme.onTertiary),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", modifier = Modifier.size(18.dp))
+                }
+            }
+            Surface(
+                color = scheme.surface,
+                shape = RoundedCornerShape(22.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, scheme.outline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier.padding(start = 2.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    IconButton(onClick = onVoice, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Default.Mic, contentDescription = "Voice input", tint = scheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = onAttach, enabled = !uploadingFiles && !isStreaming, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Default.AttachFile, contentDescription = "Attach files", tint = scheme.onSurfaceVariant)
+                    }
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = onDraftChange,
+                        maxLines = 6,
+                        textStyle = MaterialTheme.typography.bodyLarge.merge(TextStyle(color = scheme.onSurface)),
+                        cursorBrush = SolidColor(scheme.tertiary),
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp).padding(vertical = 10.dp, horizontal = 4.dp),
+                        decorationBox = { inner ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (draft.isEmpty()) {
+                                    Text(
+                                        if (isStreaming) "Steer without stopping…" else "Message",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = scheme.onSurfaceVariant,
+                                    )
+                                }
+                                inner()
+                            }
+                        },
+                    )
+                    if (isStreaming) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (draft.isNotBlank()) {
+                                FilledIconButton(
+                                    onClick = onSend,
+                                    modifier = Modifier.size(40.dp),
+                                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = scheme.tertiary, contentColor = scheme.onTertiary),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Steer", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            FilledIconButton(
+                                onClick = onStop,
+                                modifier = Modifier.size(40.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = scheme.error),
+                            ) { Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(18.dp)) }
+                        }
+                    } else {
+                        FilledIconButton(
+                            onClick = onSend,
+                            enabled = (draft.isNotBlank() || attachments.isNotEmpty()) && !uploadingFiles,
+                            modifier = Modifier.size(40.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = scheme.tertiary, contentColor = scheme.onTertiary),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
             }

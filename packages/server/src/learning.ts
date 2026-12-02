@@ -19,11 +19,29 @@ const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
 
 // ── Capped memory files ──────────────────────────────────────────────────────
 
-export const MEMORY_CAPS = { user: 1500, taste: 1500, lessons: 2500, notes: 3000 } as const;
+export const MEMORY_CAPS = {
+  user: 1500,
+  taste: 1500,
+  lessons: 2500,
+  notes: 3000,
+  goals: 2500,
+  heartbeat: 2000,
+  autonomy: 2000,
+} as const;
 export type MemoryKind = keyof typeof MEMORY_CAPS;
-export const SHARED_BRAIN_KINDS = ['user', 'taste', 'lessons'] as const;
+export const PERSONA_MEMORY_KINDS = ['user', 'taste', 'lessons', 'notes'] as const;
+export const SHARED_BRAIN_KINDS = ['user', 'taste', 'lessons', 'goals', 'heartbeat', 'autonomy'] as const;
 export type SharedBrainKind = (typeof SHARED_BRAIN_KINDS)[number];
-const MEMORY_TITLES: Record<MemoryKind, string> = { user: 'USER', taste: 'TASTE', lessons: 'LESSONS', notes: 'NOTES' };
+const PROMPT_BRIEF_KINDS: readonly MemoryKind[] = ['user', 'taste', 'lessons', 'goals', 'autonomy', 'notes'];
+const MEMORY_TITLES: Record<MemoryKind, string> = {
+  user: 'USER',
+  taste: 'TASTE',
+  lessons: 'LESSONS',
+  notes: 'NOTES',
+  goals: 'GOALS',
+  heartbeat: 'HEARTBEAT',
+  autonomy: 'AUTONOMY',
+};
 
 export function isMemoryKind(value: string): value is MemoryKind {
   return Object.prototype.hasOwnProperty.call(MEMORY_CAPS, value);
@@ -105,7 +123,7 @@ export function sharedBrainFiles(store: Store, ownerId: string, dataDir?: string
 }
 
 export function memoryFiles(store: Store, agentId: string) {
-  return (Object.keys(MEMORY_CAPS) as MemoryKind[]).map((kind) => ({ kind, title: MEMORY_TITLES[kind], cap: MEMORY_CAPS[kind], content: readMemoryFile(store, agentId, kind) }));
+  return PERSONA_MEMORY_KINDS.map((kind) => ({ kind, title: MEMORY_TITLES[kind], cap: MEMORY_CAPS[kind], content: readMemoryFile(store, agentId, kind) }));
 }
 
 export function combinedMemory(store: Store, agentId: string, kind: MemoryKind, opts: { ownerId?: string; dataDir?: string } = {}): string {
@@ -123,11 +141,11 @@ export function combinedMemory(store: Store, agentId: string, kind: MemoryKind, 
 
 /** Always in the system prompt (they are small by design). */
 export function memoryBrief(store: Store, agentId: string, opts: { ownerId?: string; dataDir?: string } = {}): string {
-  const parts = (Object.keys(MEMORY_CAPS) as MemoryKind[])
+  const parts = PROMPT_BRIEF_KINDS
     .map((kind) => ({ kind, title: MEMORY_TITLES[kind], cap: MEMORY_CAPS[kind], content: combinedMemory(store, agentId, kind, opts) }))
     .filter((file) => file.content);
   if (!parts.length) {
-    return '\n\nYour memory files are empty. Use memory_file to keep durable facts: USER (person & environment), TASTE (quality bar & preferences), LESSONS (pitfalls & fixes), NOTES (working knowledge).';
+    return '\n\nYour memory files are empty. Use memory_file to keep durable facts: USER (person & environment), TASTE (quality bar & preferences), LESSONS (pitfalls & fixes), GOALS (standing goals), AUTONOMY (permission boundaries), NOTES (working knowledge).';
   }
   return `\n\nYour memory files (keep them short; consolidate when near the cap):\n${parts.map((file) => `## ${file.title} (${file.content.length}/${file.cap})\n${file.content}`).join('\n')}`;
 }
@@ -135,9 +153,9 @@ export function memoryBrief(store: Store, agentId: string, opts: { ownerId?: str
 export function memoryFileTool(): Tool {
   return {
     name: 'memory_file',
-    description: `Structured capped memory files. USER (${MEMORY_CAPS.user} chars): durable facts about the person & environment. TASTE (${MEMORY_CAPS.taste} chars): quality bar, UI/engineering standards & dislikes. LESSONS (${MEMORY_CAPS.lessons} chars): pitfalls and fixes so mistakes never repeat. NOTES (${MEMORY_CAPS.notes} chars): your own working knowledge. Pass scope="shared" to update account-wide USER/TASTE/LESSONS across all personas, or omit/scope="persona" for this persona. action: read | append (text) | replace (text, to consolidate).`,
+    description: `Structured capped memory files. USER (${MEMORY_CAPS.user} chars): durable facts about the person & environment. TASTE (${MEMORY_CAPS.taste} chars): quality bar, UI/engineering standards & dislikes. LESSONS (${MEMORY_CAPS.lessons} chars): pitfalls and fixes. GOALS (${MEMORY_CAPS.goals} chars): standing goals & monitors. HEARTBEAT (${MEMORY_CAPS.heartbeat} chars): idle watchlist. AUTONOMY (${MEMORY_CAPS.autonomy} chars): action boundaries. NOTES (${MEMORY_CAPS.notes} chars): your own working knowledge. Pass scope="shared" to update account-wide Brain files across all personas, or omit/scope="persona" for this persona. action: read | append (text) | replace (text, to consolidate).`,
     parameters: obj({
-      file: { type: 'string', enum: ['user', 'taste', 'lessons', 'notes'] },
+      file: { type: 'string', enum: ['user', 'taste', 'lessons', 'goals', 'heartbeat', 'autonomy', 'notes'] },
       action: { type: 'string', enum: ['read', 'append', 'replace'] },
       text: { type: 'string' },
       scope: { type: 'string', enum: ['persona', 'shared'] },

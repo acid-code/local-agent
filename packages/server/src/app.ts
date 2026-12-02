@@ -27,6 +27,7 @@ import type { ModelProvider } from './providers.js';
 import type { ModelRow } from './db.js';
 import { registerRoutes } from './routes.js';
 import { Scheduler } from './scheduler.js';
+import { HeartbeatLoop } from './heartbeat.js';
 import { Notifier } from './notify.js';
 import { backupIfDue, watchOnce } from './ops.js';
 import { loadMasterKey, Vault } from './vault.js';
@@ -44,6 +45,7 @@ export interface BuiltApp {
   bus: Bus;
   vault: Vault;
   scheduler: Scheduler;
+  heartbeat: HeartbeatLoop;
   mcp: McpRuntime;
   workbench: Workbench | null;
   browser: ManagedBrowser | null;
@@ -106,10 +108,12 @@ export async function buildApp(options: {
   const mcp = new McpRuntime(store, docker, { secretsFor: (id) => vault.mcpEnv(id), cacheDir: path.join(config.dataDir, 'mcp-cache') });
   engine.mcpTools = () => mcp.agentTools();
   const scheduler = new Scheduler(store, engine);
+  const heartbeat = new HeartbeatLoop({ store, engine, bus, dataDir: config.dataDir, fetchImpl: options.fetchImpl ?? fetch, providerOverride: options.providerOverride });
   engine.recover();
   const notifier = new Notifier(store, bus, engine, config.dataDir, options.fetchImpl ?? fetch);
   if (options.startScheduler !== false) {
     scheduler.start();
+    heartbeat.start();
     notifier.start();
     triggers.start();
     if (!process.env.VITEST) mcp.startAll();
@@ -181,7 +185,7 @@ export async function buildApp(options: {
     reply.code(status || 500).send({ error: status >= 500 && status !== 507 ? 'Internal error' : message });
   });
 
-  registerRoutes(app, { store, engine, bus, docker, mcp, vault, vpn, notifier, config, fetchImpl: options.fetchImpl ?? fetch, autoConnectors: options.startScheduler !== false && !process.env.VITEST });
+  registerRoutes(app, { store, engine, bus, docker, mcp, vault, vpn, notifier, heartbeat, config, fetchImpl: options.fetchImpl ?? fetch, autoConnectors: options.startScheduler !== false && !process.env.VITEST });
   registerLiveComputer(app, { control: computer, browser });
 
   if (options.serveWeb !== false && fs.existsSync(config.webDist)) {
@@ -231,6 +235,7 @@ export async function buildApp(options: {
   ];
   app.addHook('onClose', async () => {
     scheduler.stop();
+    heartbeat.stop();
     notifier.stop();
     triggers.stop();
     await workbench?.stop().catch(() => undefined);
@@ -240,5 +245,5 @@ export async function buildApp(options: {
     store.close();
   });
 
-  return { app, store, engine, bus, vault, scheduler, config, mcp, workbench, browser, computer, vpn };
+  return { app, store, engine, bus, vault, scheduler, heartbeat, config, mcp, workbench, browser, computer, vpn };
 }

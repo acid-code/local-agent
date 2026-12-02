@@ -1,6 +1,7 @@
 package com.localagent.app.data
 
 import android.content.Context
+import android.util.Base64
 import com.localagent.app.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -111,6 +112,38 @@ class LocalAgentClient(context: Context) {
                 throw ApiException(resp.code, msg)
             }
             if (raw.isBlank()) JSONObject() else JSONObject(raw)
+        }
+    }
+
+    /** Upload a user-picked file (up to 50 MB) to the server Library and stage it into the persona workspace. */
+    suspend fun uploadFile(name: String, bytes: ByteArray, sessionId: String?): RemoteFile = withContext(Dispatchers.IO) {
+        val uploadClient = http.newBuilder()
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+        val payload = JSONObject().apply {
+            put("name", name)
+            put("contentBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+        }
+        val req = Request.Builder()
+            .url(url("/api/files"))
+            .post(payload.toString().toRequestBody(jsonType))
+            .build()
+        uploadClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
+                throw ApiException(resp.code, msg)
+            }
+            val f = JSONObject(raw).getJSONObject("file")
+            RemoteFile(
+                id = f.getString("id"),
+                name = f.optString("name", name).ifBlank { name },
+                mime = f.optString("mime", "application/octet-stream").ifBlank { "application/octet-stream" },
+                size = f.optLong("size", bytes.size.toLong()),
+            )
         }
     }
 
@@ -255,10 +288,28 @@ class LocalAgentClient(context: Context) {
         }
     }
 
-    suspend fun sendMessage(sessionId: String, content: String, agentId: String?): String {
+    suspend fun sendMessage(
+        sessionId: String,
+        content: String,
+        agentId: String?,
+        attachments: List<RemoteFile> = emptyList(),
+    ): String {
         val json = requestJson("POST", "/api/sessions/$sessionId/messages", JSONObject().apply {
             put("content", content)
             if (!agentId.isNullOrBlank()) put("agentId", agentId)
+            if (attachments.isNotEmpty()) {
+                val arr = JSONArray()
+                attachments.forEach { file ->
+                    arr.put(JSONObject().apply {
+                        put("kind", "file")
+                        put("id", file.id)
+                        if (file.mime.startsWith("image/", ignoreCase = true)) {
+                            put("ocr", "auto")
+                        }
+                    })
+                }
+                put("mentions", arr)
+            }
         })
         return json.getJSONObject("run").getString("id")
     }

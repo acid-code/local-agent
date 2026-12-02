@@ -41,7 +41,7 @@ const SECTIONS: Def[] = [
   { id: 'language', group: 'General', label: tr('Language'), icon: Languages, blurb: tr('Interface language and Hebrew polishing.'), words: 'language hebrew עברית english rtl locale translate' },
   { id: 'system', group: 'General', label: tr('System'), icon: Cpu, blurb: tr('Models, Ollama pulls, llama-server, SearXNG web search, and image generation.'), words: 'system models ollama llama-server pull refresh searxng search url gemini image limits quota tier setup auto roles fast coder main' },
   { id: 'personas', group: 'General', label: tr('Personas'), icon: Bot, blurb: tr('Who you talk to. Edit one from the chat with its name.'), words: 'personas agents prompt instructions tools skills face voice' },
-  { id: 'brain', group: 'General', label: tr('Brain & Taste'), icon: Brain, blurb: tr('Shared USER.md, TASTE.md and LESSONS.md read by all your personas and the QA Critic.'), words: 'brain taste user lessons memory preferences quality standards' },
+  { id: 'brain', group: 'General', label: tr('Brain & Taste'), icon: Brain, blurb: tr('Shared USER.md, TASTE.md, LESSONS.md, GOALS.md, HEARTBEAT.md and AUTONOMY.md used across personas and proactive runs.'), words: 'brain taste user lessons goals heartbeat autonomy proactive monitor memory preferences quality standards' },
   { id: 'workspaces', group: 'General', label: tr('Workspaces'), icon: FolderGit2, blurb: tr('Folders and repos chats can attach.'), words: 'workspaces folders repos git clone sets' },
   { id: 'data', group: 'General', label: tr('Data'), icon: Archive, blurb: tr('Your account, backups and exports.'), words: 'backups snapshot restore export password account diagnostics' },
   { id: 'updates', group: 'General', label: tr('About & updates'), icon: RefreshCw, blurb: tr('App and server versions. Check for a new Windows app.'), words: 'about version update updates upgrade check download release installer apk windows desktop' },
@@ -53,7 +53,7 @@ const SECTIONS: Def[] = [
   { id: 'debug', group: 'Admin', owner: true, label: tr('Debug'), icon: Bug, blurb: tr('Logs, run inspector and diagnostics. Nothing leaves this machine.'), words: 'logs inspector replay tool test diagnostics' },
   { id: 'remote', group: 'Admin', owner: true, label: tr('Remote access'), icon: Globe, blurb: tr('Reach this box from your phone or laptop.'), words: 'tailscale phone lan network access cloudflare' },
 ];
-const ALIASES: Record<string, string> = { about: 'updates', version: 'updates', backups: 'data', account: 'data', models: 'system', setup: 'system', quota: 'system', images: 'system', searxng: 'system', taste: 'brain', memory: 'brain', lessons: 'brain' };
+const ALIASES: Record<string, string> = { about: 'updates', version: 'updates', backups: 'data', account: 'data', models: 'system', setup: 'system', quota: 'system', images: 'system', searxng: 'system', taste: 'brain', memory: 'brain', lessons: 'brain', goals: 'brain', heartbeat: 'brain', autonomy: 'brain' };
 
 /** Autosave feedback: a "Saved" tick in the header for a moment after any change lands. */
 function useSavedTick() {
@@ -168,14 +168,18 @@ function PersonasBlock() {
   );
 }
 
-interface BrainFileRow { kind: 'user' | 'taste' | 'lessons'; title: string; filename: string; cap: number; content: string }
+interface BrainFileRow { kind: 'user' | 'taste' | 'lessons' | 'goals' | 'heartbeat' | 'autonomy'; title: string; filename: string; cap: number; content: string }
+interface HeartbeatStatusShape { enabled: boolean; intervalMinutes: number; decisionTier: 'observe' | 'draft' | 'act'; running: boolean; lastCheckAt: string | null; lastOutcome: string; lastActionAt: string | null; lastSummary: string | null; lastRunId: string | null; nextCheckAt: string | null }
 
-function BrainBlock() {
+function BrainBlock({ owner = false }: { owner?: boolean }) {
   const [files, setFiles] = useState<BrainFileRow[] | null>(null);
+  const [hb, setHb] = useState<HeartbeatStatusShape | null>(null);
+  const [checking, setChecking] = useState(false);
   const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   useEffect(() => {
     api<{ files: BrainFileRow[] }>('/api/brain').then((data) => setFiles(data.files)).catch(() => setFiles([]));
-  }, []);
+    if (owner) api<HeartbeatStatusShape>('/api/heartbeat/status').then(setHb).catch(() => undefined);
+  }, [owner]);
 
   const update = (kind: BrainFileRow['kind'], content: string) => {
     setFiles((rows) => rows?.map((row) => (row.kind === kind ? { ...row, content } : row)) ?? rows);
@@ -190,32 +194,103 @@ function BrainBlock() {
     }, 800);
   };
 
+  const patchHeartbeat = async (patch: Partial<Pick<HeartbeatStatusShape, 'enabled' | 'intervalMinutes' | 'decisionTier'>>) => {
+    if (!hb) return;
+    setHb({ ...hb, ...patch });
+    try {
+      await api('/api/settings', { method: 'PATCH', body: JSON.stringify({ heartbeat: patch }) });
+      const fresh = await api<HeartbeatStatusShape>('/api/heartbeat/status');
+      setHb(fresh);
+      window.dispatchEvent(new Event('la:saved'));
+    } catch (error) {
+      toast(errorText(error), 'error');
+    }
+  };
+
+  const runHeartbeatNow = async () => {
+    setChecking(true);
+    try {
+      const fresh = await post<HeartbeatStatusShape>('/api/heartbeat/run', {});
+      setHb(fresh);
+      toast(`${tr('Heartbeat')}: ${fresh.lastOutcome}${fresh.lastSummary ? ` — ${fresh.lastSummary}` : ''}`, 'ok');
+    } catch (error) {
+      toast(errorText(error), 'error');
+    } finally {
+      setChecking(false);
+    }
+  };
+
   if (!files) return <div className="skeleton-lines"><span /><span /></div>;
   return (
-    <div className="card" id="brain">
-      {files.map((file) => {
-        const placeholder = file.kind === 'user'
-          ? tr('Who you are, your hardware, environment, and communication preferences')
-          : file.kind === 'taste'
-            ? tr('Quality standards the Critic checks before finishing (e.g. uncluttered UIs, verify live endpoints, release APKs only)')
-            : tr('Pitfalls and lessons captured automatically across runs');
-        return (
-          <label key={file.kind} className="field memory-field">
-            <span className="row">
-              <strong className="grow mono">{file.filename}</strong>
-              <span className={file.content.length > file.cap ? 'faint mono over' : 'faint mono'}>{file.content.length}/{file.cap}</span>
-            </span>
-            <textarea
-              rows={file.kind === 'lessons' ? 5 : 4}
-              value={file.content}
-              maxLength={file.cap}
-              placeholder={placeholder}
-              onChange={(event) => update(file.kind, event.target.value)}
-            />
+    <>
+      {owner && hb && (
+        <div className="card" id="heartbeat-controls" style={{ marginBottom: 12 }}>
+          <div className="card-head">
+            <h3>{tr('Proactive Heartbeat')}</h3>
+            <button className="btn small" type="button" disabled={checking || hb.running} onClick={() => void runHeartbeatNow()}>
+              {checking || hb.running ? tr('Checking…') : tr('Run check now')}
+            </button>
+          </div>
+          <label className="field toggle-field">
+            <span>{tr('Enable idle Heartbeat monitor (runs only when GPU and sessions are idle)')}</span>
+            <input type="checkbox" role="switch" checked={hb.enabled} onChange={(e) => void patchHeartbeat({ enabled: e.target.checked })} />
           </label>
-        );
-      })}
-    </div>
+          <div className="row" style={{ gap: 12, flexWrap: 'wrap' }}>
+            <label className="field" style={{ flex: '1 1 180px' }}>
+              <span>{tr('Check interval')}</span>
+              <select value={hb.intervalMinutes} onChange={(e) => void patchHeartbeat({ intervalMinutes: Number(e.target.value) })}>
+                <option value={15}>{tr('Every 15 minutes')}</option>
+                <option value={30}>{tr('Every 30 minutes')}</option>
+                <option value={45}>{tr('Every 45 minutes')}</option>
+                <option value={60}>{tr('Every 60 minutes')}</option>
+                <option value={120}>{tr('Every 2 hours')}</option>
+              </select>
+            </label>
+            <label className="field" style={{ flex: '2 1 260px' }}>
+              <span>{tr('Decision tier')}</span>
+              <select value={hb.decisionTier} onChange={(e) => void patchHeartbeat({ decisionTier: e.target.value as HeartbeatStatusShape['decisionTier'] })}>
+                <option value="observe">{tr('Observe: monitor only & push alerts')}</option>
+                <option value="draft">{tr('Draft: research, prepare branches/drafts & notify')}</option>
+                <option value="act">{tr('Act: execute safe goals per AUTONOMY.md & notify')}</option>
+              </select>
+            </label>
+          </div>
+          <p className="faint mono" style={{ marginBottom: 0 }}>
+            {tr('Last check')}: {hb.lastOutcome}{hb.lastCheckAt ? ` · ${hb.lastCheckAt.slice(0, 19).replace('T', ' ')}` : ''}{hb.lastSummary ? ` — ${hb.lastSummary}` : ''}
+          </p>
+        </div>
+      )}
+      <div className="card" id="brain">
+        {files.map((file) => {
+          const placeholder = file.kind === 'user'
+            ? tr('Who you are, your hardware, environment, and communication preferences')
+            : file.kind === 'taste'
+              ? tr('Quality standards the Critic checks before finishing (e.g. uncluttered UIs, verify live endpoints, release APKs only)')
+              : file.kind === 'lessons'
+                ? tr('Pitfalls and lessons captured automatically across runs')
+                : file.kind === 'goals'
+                  ? tr('Standing goals, active projects, and topics to research or improve when idle')
+                  : file.kind === 'heartbeat'
+                    ? tr('Periodic watch items (e.g. check price/stock changes, repo CI, container health)')
+                    : tr('Action tiers: what to do automatically, what to notify about, and what always needs approval');
+          return (
+            <label key={file.kind} className="field memory-field">
+              <span className="row">
+                <strong className="grow mono">{file.filename}</strong>
+                <span className={file.content.length > file.cap ? 'faint mono over' : 'faint mono'}>{file.content.length}/{file.cap}</span>
+              </span>
+              <textarea
+                rows={file.kind === 'lessons' || file.kind === 'goals' ? 5 : 4}
+                value={file.content}
+                maxLength={file.cap}
+                placeholder={placeholder}
+                onChange={(event) => update(file.kind, event.target.value)}
+              />
+            </label>
+          );
+        })}
+      </div>
+    </>
   );
 }
 
@@ -735,7 +810,7 @@ function OwnerSettings() {
           {show('language') && <Block id="language"><LanguageSettings /></Block>}
       {show('system') && <Block id="system"><SystemBlock owner settings={settings} patchSettings={patchSettings} /></Block>}
       {show('personas') && <Block id="personas"><PersonasBlock /></Block>}
-      {show('brain') && <Block id="brain"><BrainBlock /></Block>}
+      {show('brain') && <Block id="brain"><BrainBlock owner /></Block>}
       {show('workspaces') && <Block id="workspaces"><WorkspacesBlock /></Block>}
       {show('data') && <Block id="data">
         <div className="card" id="backups">

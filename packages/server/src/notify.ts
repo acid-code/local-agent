@@ -73,7 +73,7 @@ export class Notifier {
   private token() { return process.env.TELEGRAM_BOT_TOKEN || ''; }
   private chat() { return process.env.TELEGRAM_CHAT_ID || ''; }
 
-  private async onEvent(event: { type: string; runId?: string; approval?: { id: string; toolName?: string; reason?: string; status?: string }; message?: string; exhausted?: boolean }) {
+  private async onEvent(event: { type: string; runId?: string; approval?: { id: string; toolName?: string; reason?: string; status?: string }; message?: string; title?: string; exhausted?: boolean }) {
     if (event.type === 'approval' && event.approval) {
       // The bus also announces approvals when they are decided, and again when a run resumes; notify once, and only while it waits.
       if (!shouldNotifyApproval(event.approval, this.seen)) return;
@@ -87,6 +87,9 @@ export class Notifier {
       await this.pushOnce(`quota:${new Date().toISOString().slice(0, 10)}`, 'Gemini quota is used up. New turns stay on the local model.');
     } else if (event.type === 'watch') {
       await this.pushOnce(`watch:${event.message}`, String(event.message));
+    } else if (event.type === 'heartbeat' && event.message) {
+      const text = event.title ? `${event.title}\n${event.message}` : event.message;
+      await this.pushOnce(`hb:${event.runId || event.message.slice(0, 60)}`, text);
     }
   }
 

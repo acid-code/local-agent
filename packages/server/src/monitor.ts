@@ -56,6 +56,7 @@ const CLAIMS = /\b(done|completed?|succeeded|success(?:fully)?|fixed|created|sav
 const ADMITS = /\b(error|failed|fail(?:ure)?|couldn'?t|could not|unable|didn'?t work|not able|blocked|denied|timed? out|instead|retry|retried|another way)\b|נכשל|שגיאה|לא הצלח|לא הצלחתי|נחסם/i;
 
 export interface FalseSuccess { flagged: boolean; reason: string; failedTools: string[] }
+const FILE_EDIT_TOOLS = new Set(['create_file', 'write_file', 'apply_patch', 'edit_file']);
 /** Claims success in the final reply after a failed tool call (or non-zero shell/git exit, or fabricated cited URL), without admitting the failure. */
 export function falseSuccess(steps: Pick<StepRow, 'kind' | 'name' | 'status' | 'error' | 'index' | 'output'>[], finalReply: string, runStatus: string): FalseSuccess {
   const tools = steps.filter((step) => step.kind === 'tool' || step.kind === 'contract');
@@ -65,8 +66,11 @@ export function falseSuccess(steps: Pick<StepRow, 'kind' | 'name' | 'status' | '
     return /^exit [1-9]\d*\b/m.test(out);
   };
   const failed = tools.filter((step) => step.status === 'failed' || step.status === 'error' || Boolean(step.error) || hasNonZeroExit(step));
-  // A failure that a later call of the same tool recovered from does not count.
-  const unrecovered = failed.filter((step) => !tools.some((later) => later.name === step.name && later.index > step.index && later.status === 'completed' && !later.error && !hasNonZeroExit(later)));
+  // A failure that a later call of the same tool (or sibling file-edit tool) recovered from does not count.
+  const unrecovered = failed.filter((step) => !tools.some((later) => {
+    if (later.index <= step.index || later.status !== 'completed' || later.error || hasNonZeroExit(later)) return false;
+    return later.name === step.name || (FILE_EDIT_TOOLS.has(step.name) && FILE_EDIT_TOOLS.has(later.name));
+  }));
   const names = [...new Set(unrecovered.map((step) => step.name))];
   if (!unrecovered.length) {
     // Stronger check: if web tools ran, verify URLs claimed as fetched/checked were actually seen in tool outputs.

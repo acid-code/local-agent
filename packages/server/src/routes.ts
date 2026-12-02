@@ -78,6 +78,7 @@ import { isLlamaServerProvider } from './coexist.js';
 import { localStatus } from './images.js';
 import { activeRunOf, sessionEventFilter } from './session-events.js';
 import { VpnManager } from './vpn.js';
+import type { HeartbeatLoop } from './heartbeat.js';
 
 type Ctx = {
   autoConnectors?: boolean;
@@ -89,6 +90,7 @@ type Ctx = {
   vault: Vault;
   vpn?: VpnManager;
   notifier: Notifier;
+  heartbeat?: HeartbeatLoop;
   config: { dataDir: string };
   fetchImpl: typeof fetch;
 };
@@ -96,7 +98,7 @@ type Ctx = {
 let lastScan: Awaited<ReturnType<typeof scanMachine>> | null = null;
 
 export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
-  const { store, engine, bus, docker, mcp, vault, notifier, config, fetchImpl } = ctx;
+  const { store, engine, bus, docker, mcp, vault, notifier, heartbeat, config, fetchImpl } = ctx;
   const vpn = ctx.vpn ?? new VpnManager(docker, vault);
 
   app.get('/api/health', async () => ({ ok: true, version: VERSION }));
@@ -246,11 +248,31 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
           steps: z.number().int().min(1).max(50), cfg: z.number().min(0).max(20), size: z.number().int().min(256).max(1024), sampler: z.string().regex(/^[a-z0-9_+]+$/), ramGiB: z.number().min(0).max(256), licence: z.string().max(80),
         })).max(20).optional(),
       }).optional(),
+      heartbeat: z.object({
+        enabled: z.boolean().optional(),
+        intervalMinutes: z.number().int().min(10).max(1440).optional(),
+        decisionTier: z.enum(['observe', 'draft', 'act']).optional(),
+        agentId: z.string().nullable().optional(),
+        quietHoursStart: z.number().int().min(0).max(23).nullable().optional(),
+        quietHoursEnd: z.number().int().min(0).max(23).nullable().optional(),
+      }).optional(),
     }), req.body);
     const current = store.getSettings();
-    const next = { ...current, ...body, imageGen: { ...current.imageGen, ...(body.imageGen ?? {}) } };
+    const next = {
+      ...current,
+      ...body,
+      imageGen: { ...current.imageGen, ...(body.imageGen ?? {}) },
+      heartbeat: { ...(current.heartbeat ?? { enabled: false, intervalMinutes: 45, decisionTier: 'draft' as const, agentId: null }), ...(body.heartbeat ?? {}) },
+    };
     const saved = store.saveSettings(next, 'Settings updated', { settings: next, agents: store.listAgents() });
     return { settings: saved };
+  });
+  app.get('/api/heartbeat/status', async () => (
+    heartbeat ? heartbeat.status() : { enabled: false, intervalMinutes: 45, decisionTier: 'draft', agentId: null, running: false, lastCheckAt: null, lastOutcome: 'never', lastActionAt: null, lastSummary: null, lastRunId: null, nextCheckAt: null }
+  ));
+  app.post('/api/heartbeat/run', async () => {
+    if (!heartbeat) throw http(503, 'Heartbeat loop not available.');
+    return await heartbeat.tick({ force: true });
   });
 
   app.get('/api/persona-messages', async (req) => {

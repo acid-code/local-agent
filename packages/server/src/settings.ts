@@ -56,7 +56,29 @@ export interface Settings {
   autoDiagnostics?: boolean;
   /** Browser backend selection: auto (Obscura fast / RAM-aware with Chromium fallback), obscura, or chromium. */
   browserEngine?: 'auto' | 'obscura' | 'chromium';
+  /** Proactive idle Heartbeat loop & autonomous decision tier settings. */
+  heartbeat?: HeartbeatSettings;
 }
+
+export type DecisionTier = 'observe' | 'draft' | 'act';
+
+export interface HeartbeatSettings {
+  enabled: boolean;
+  intervalMinutes: number;
+  decisionTier: DecisionTier;
+  agentId: string | null;
+  quietHoursStart?: number | null;
+  quietHoursEnd?: number | null;
+}
+
+export const DEFAULT_HEARTBEAT: HeartbeatSettings = {
+  enabled: false,
+  intervalMinutes: 45,
+  decisionTier: 'draft',
+  agentId: null,
+  quietHoursStart: null,
+  quietHoursEnd: null,
+};
 
 export interface ImageGenSettings {
   mode: 'auto' | 'local' | 'gemini' | 'off';
@@ -113,7 +135,28 @@ export const DEFAULT_SETTINGS: Settings = {
   ramBudgetGiB: 40,
   ramSystemReserveGiB: 1.5,
   imageGen: { mode: 'auto', backend: 'sdcpp', sdBinary: '', localModel: 'sd-turbo', extraModels: [], httpUrl: '', geminiModel: 'gemini-2.5-flash-image', steps: 1, size: 512 },
+  heartbeat: { ...DEFAULT_HEARTBEAT },
 };
+
+export function normalizeHeartbeat(value?: Partial<HeartbeatSettings> | null): HeartbeatSettings {
+  const intervalRaw = Number(value?.intervalMinutes ?? DEFAULT_HEARTBEAT.intervalMinutes);
+  const intervalMinutes = Number.isFinite(intervalRaw) ? Math.min(1440, Math.max(10, Math.round(intervalRaw))) : DEFAULT_HEARTBEAT.intervalMinutes;
+  const rawTier = value?.decisionTier;
+  const decisionTier: DecisionTier = rawTier === 'observe' || rawTier === 'act' ? rawTier : 'draft';
+  const qh = (v: unknown) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 0 && n <= 23 ? n : null;
+  };
+  return {
+    enabled: Boolean(value?.enabled ?? DEFAULT_HEARTBEAT.enabled),
+    intervalMinutes,
+    decisionTier,
+    agentId: typeof value?.agentId === 'string' && value.agentId.trim() ? value.agentId.trim() : null,
+    quietHoursStart: qh(value?.quietHoursStart),
+    quietHoursEnd: qh(value?.quietHoursEnd),
+  };
+}
 
 export function normalizeSettings(value: Partial<Settings> | null | undefined): Settings {
   const rawEngine = value?.browserEngine;
@@ -126,6 +169,7 @@ export function normalizeSettings(value: Partial<Settings> | null | undefined): 
     autoModels: { ...DEFAULT_AUTO_MAP, ...(value?.autoModels ?? {}), main: value?.autoModels?.main?.trim() || DEFAULT_AUTO_MAP.main },
     toolSupport: { ...(value?.toolSupport ?? {}) },
     imageGen: { ...DEFAULT_SETTINGS.imageGen, ...(value?.imageGen ?? {}) },
+    heartbeat: normalizeHeartbeat(value?.heartbeat),
     version: value?.version || DEFAULT_SETTINGS.version,
   };
 }

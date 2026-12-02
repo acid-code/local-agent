@@ -89,14 +89,34 @@ export function promiseOnly(reply: string): boolean {
   return PROMISE_EN.test(last) || PROMISE_HE.test(last);
 }
 
+/** Extract target file paths cleanly from tool input (never match code filenames mentioned inside prose/Markdown bodies). */
+function editedPathsFromInput(name: string, input: unknown): string[] {
+  if (!input || typeof input !== 'object') return [];
+  const obj = input as { path?: unknown; file?: unknown; patch?: unknown };
+  const paths: string[] = [];
+  if (typeof obj.path === 'string' && obj.path.trim()) paths.push(obj.path.trim());
+  if (typeof obj.file === 'string' && obj.file.trim()) paths.push(obj.file.trim());
+  if (name === 'apply_patch' && typeof obj.patch === 'string') {
+    for (const m of obj.patch.matchAll(/^(?:--- a\/|\+\+\+ b\/|\*\*\* (?:Update|Add|Delete) File:\s*)(.+)$/gm)) {
+      const candidate = m[1]?.trim();
+      if (candidate && candidate !== '/dev/null') paths.push(candidate);
+    }
+  }
+  return paths;
+}
+
 /** Code files edited after the last shell command: nothing ran tests, a build or the code since. */
 export function unverifiedEdits(steps: Pick<StepRow, 'kind' | 'name' | 'status' | 'input' | 'index'>[]): string[] {
   const done = steps.filter((step) => step.kind === 'tool' && step.status === 'completed');
   const lastShell = Math.max(-1, ...done.filter((step) => step.name === 'shell' || step.name === 'run_tests').map((step) => step.index));
   const files = new Set<string>();
+  const codeExt = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|rb|php|cs|c|cc|cpp|h|hpp|vue|svelte)$/i;
   for (const step of done) {
     if (!EDIT_TOOLS.has(step.name) || step.index < lastShell) continue;
-    for (const match of JSON.stringify(step.input ?? '').slice(0, 20_000).match(CODE_FILE) ?? []) files.add(match.replace(/^[ab]\//, ''));
+    for (const p of editedPathsFromInput(step.name, step.input)) {
+      const clean = p.replace(/^[ab]\//, '');
+      if (codeExt.test(clean)) files.add(clean);
+    }
   }
   return [...files].slice(0, 8);
 }
