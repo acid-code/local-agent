@@ -916,9 +916,15 @@ export class Engine {
       imageUrl: null,
       routingNote: 'Steering',
     });
+    const loopFloor = this.store.listSteps(runId).reduce((max, s) => Math.max(max, s.index), -1) + 1;
     const updated = this.store.updateRun(runId, {
       cursor: {
         ...run.cursor,
+        noTools: false,
+        loop: undefined,
+        failStreak: undefined,
+        badArgs: undefined,
+        loopFloor,
         steering: { id: message.id, content },
         phase: run.status === 'awaiting_approval' || run.status === 'awaiting_secret' ? run.cursor.phase : 'model',
       },
@@ -1175,7 +1181,7 @@ export class Engine {
     let current = this.store.getRun(run.id)!;
     if (current.cursor.steering) {
       const steering = current.cursor.steering;
-      const steeringNote = `\n\nUSER STEERING (newest instruction; apply it without stopping the rest of the task unless it directly conflicts):\n${steering.content}`;
+      const steeringNote = `\n\n[USER STEERING — HIGHEST PRIORITY, OBEY IMMEDIATELY]:\n${steering.content}`;
       current = this.store.updateRun(run.id, {
         cursor: {
           ...current.cursor,
@@ -2032,6 +2038,34 @@ export class Engine {
         continue;
       }
       const loopNote = loop.count >= LOOP_NUDGE ? `\n[loop] This is call ${loop.count} in a row of ${call.name} with the same arguments. Repeating it will not change the result: use what you have, try a different approach, or answer.` : '';
+      const rawHistory = this.store.listSteps(run.id);
+      const floor = latest.cursor.loopFloor ?? 0;
+      const cycleHistory = rawHistory
+        .filter((s) => s.kind === 'tool' && s.index >= floor)
+        .map((s) => {
+          const inp = (s.input ?? {}) as Record<string, unknown>;
+          const outText = typeof s.output === 'string' ? s.output : '';
+          return {
+            sig: `${s.name}:${stableJson(inp)}`,
+            name: s.name,
+            command: s.name === 'shell' ? String(inp.command ?? '') : undefined,
+            exitedZero: s.status === 'completed' && !s.error && !/^exit [1-9]\d*\b/m.test(outText),
+          };
+        });
+      const cycleCheck = detectToolCycle(cycleHistory, {
+        sig,
+        name: call.name,
+        command: call.name === 'shell' ? String(args.command ?? '') : undefined,
+      });
+      if (cycleCheck?.block) {
+        this.store.addStep({ runId: run.id, kind: 'contract', name: 'loop', status: 'completed', input: { tool: call.name, kind: cycleCheck.kind }, output: cycleCheck.message, toolCallId: call.id, turn: run.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: null, startedAt: now() });
+        this.store.addLog('warn', `Run ${run.id}: ${cycleCheck.kind} guard blocked ${call.name}: ${cycleCheck.message.slice(0, 140)}`, undefined, 'engine');
+        this.persistTool(run, call, cycleCheck.message, 'failed', false);
+        completed.add(call.id);
+        this.bumpTools(run.id, completed);
+        continue;
+      }
+      const sliceNudge = cycleCheck && !cycleCheck.block ? `\n${cycleCheck.message}` : '';
       // A read-only call repeated with nothing changed since: point at the earlier result instead of running (and pasting)
       // it again. After a write, shell command or other change, it runs fresh (the file or state may differ now).
       if (!tool.mutates(args)) {
@@ -2211,7 +2245,7 @@ export class Engine {
         }
         const workaroundTip = call.name === 'shell' ? shellWorkaroundTip(String(args.command || ''), new Set(tools.map((t) => t.name))) : '';
         this.store.updateStep(step.id, { status: 'completed', output, latencyMs: Date.now() - started, endedAt: now() });
-        this.persistTool(run, call, `${output}${workaroundTip}${loopNote}${planNote}`, 'completed', false);
+        this.persistTool(run, call, `${output}${workaroundTip}${loopNote}${sliceNudge}${planNote}`, 'completed', false);
         this.bus.publish({ type: 'step', runId: run.id, step: this.store.getStep(step.id) });
         if (run.cursor.helperId) {
           this.autonomy.noteProgress(run.cursor.helperId, { tool: call.name, summary: stepSummary, status: 'completed', at: now() });
@@ -4369,6 +4403,62 @@ const LOOP_STOP = 4;
 export function stableJson(value: unknown): string {
   const sort = (item: unknown): unknown => Array.isArray(item) ? item.map(sort) : item && typeof item === 'object' ? Object.fromEntries(Object.keys(item as Record<string, unknown>).sort().map((key) => [key, sort((item as Record<string, unknown>)[key])])) : item;
   return JSON.stringify(sort(value ?? {}));
+}
+
+const MUTATING_SHELL_RE = /\b(nohup|start|restart|kill|pkill|rm\s|git\s+commit|git\s+push|docker\s+(?:run|restart|compose\s+up))\b/i;
+const SHELL_SLICE_CMD_RE = /^\s*(?:cat|sed|head|tail|awk)\b/;
+const SHELL_FILE_TARGET_RE = /([\w./-]+\.(?:md|ts|tsx|js|jsx|py|json|txt|yaml|yml|sh|log|sql|kt|java|go|rs))\b/i;
+
+function shellSliceTarget(command?: string): string | null {
+  if (!command || !SHELL_SLICE_CMD_RE.test(command)) return null;
+  return command.match(SHELL_FILE_TARGET_RE)?.[1] ?? null;
+}
+
+/**
+ * Detect multi-step alternating cycles (A→B→C→D→A→B→C→D), duplicate successful launch/mutating shell commands,
+ * or repeated shell cat/sed/head/tail file-slicing loops.
+ */
+export function detectToolCycle(
+  history: Array<{ sig: string; name: string; command?: string; exitedZero: boolean }>,
+  next: { sig: string; name: string; command?: string },
+): { kind: 'cycle' | 'repeat-shell' | 'slice-loop'; block: boolean; message: string } | null {
+  const seq = [...history.map((h) => h.sig), next.sig];
+  for (const k of [2, 3, 4, 5]) {
+    if (seq.length < 2 * k) continue;
+    const tail = seq.slice(-k);
+    if (new Set(tail).size < 2) continue;
+    const prev = seq.slice(-2 * k, -k);
+    if (tail.every((s, idx) => s === prev[idx])) {
+      return {
+        kind: 'cycle',
+        block: true,
+        message: `Blocked repeated ${k}-step tool cycle (${next.name}). You already ran this exact sequence twice in a row — do NOT repeat it. Verify the current state once or move to the next step.`,
+      };
+    }
+  }
+  if (next.name === 'shell' && next.command && MUTATING_SHELL_RE.test(next.command)) {
+    const prior = history.slice(-10).some((h) => h.sig === next.sig && h.exitedZero);
+    if (prior) {
+      return {
+        kind: 'repeat-shell',
+        block: true,
+        message: 'Blocked duplicate command: you already ran this exact mutating shell command successfully earlier in this run. Do not run it again — verify its status or move on.',
+      };
+    }
+  }
+  const target = next.name === 'shell' ? shellSliceTarget(next.command) : null;
+  if (target) {
+    const priorSlices = history.slice(-6).filter((h) => h.name === 'shell' && shellSliceTarget(h.command) === target).length;
+    const total = priorSlices + 1;
+    if (total >= 3) {
+      return {
+        kind: 'slice-loop',
+        block: total >= 4,
+        message: `Stop slicing ${target} with shell cat/sed/head/tail (${total}x) — use read_file({ path: "${target}", startLine, endLine }) or grep instead.`,
+      };
+    }
+  }
+  return null;
 }
 
 export const CONTRACT_ALWAYS = new Set([

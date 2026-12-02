@@ -19,7 +19,7 @@ export interface DistillCandidate {
 
 type StepLike = Pick<StepRow, 'kind' | 'name' | 'status' | 'input' | 'output' | 'error'>;
 
-const PREF_CUE_RE = /\b(always|never|don'?t ever|from now on|remember that|too cluttered|i prefer|i hate|stop doing|quality bar)\b/i;
+const PREF_CUE_RE = /\b(always|never|don'?t ever|from now on|remember that|too cluttered|i prefer|i hate|stop doing|quality bar|in english|in hebrew|keep it in|only up to|stop at \$|budget is|max \$)\b/i;
 const TRIVIAL_SHELL_RE = /^\s*(ls|grep|rg|which|type|command|test|\[|cat|head|tail|stat|pwd|echo|find)\b/;
 const WORKFLOW_FAMILIES: { label: string; re: RegExp }[] = [
   { label: 'gradlew', re: /\b(?:\.\/)?gradlew\b/ },

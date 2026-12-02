@@ -74,6 +74,7 @@ export interface RunCursor {
   longTask?: boolean;
   taskRounds?: number;
   criticRounds?: number;
+  loopFloor?: number;
   customTools?: string[];
   /** Background helper limits: fewer model steps, a shorter wall clock, and only these tools. */
   maxSteps?: number;

@@ -510,19 +510,23 @@ export class Autonomy {
             return rows.length ? rows.map((row) => `${row.id}\t${row.enabled ? 'on' : 'paused'}\t${row.cron}\t${row.name}\tnext ${row.nextRunAt || '—'}`).join('\n') : 'No timers yet.';
           }
           if (action === 'create') {
-            const name = String(args.name || '').trim() || 'Timer';
+            const rawName = String(args.name || '').trim() || 'Timer';
             const cron = String(args.cron || '').trim();
             const prompt = String(args.prompt || '').trim();
             if (!prompt) throw new Error('A timer needs a prompt.');
             let next: string;
             try { next = nextCron(cron, new Date()).toISOString(); } catch { throw new Error(`"${cron}" is not a 5-field cron like "0 8 * * 1-5".`); }
             if (ctx.store.listSchedules().filter((row) => row.agentId === ctx.agent.id).length >= HELPER_LIMITS.maxTimersPerPersona) throw new Error(`You already have ${HELPER_LIMITS.maxTimersPerPersona} timers. Delete one first.`);
+            const alreadyTagged = /\[(heartbeat|watchdog)\]/i.test(`${rawName} ${prompt}`) || /^heartbeat:/i.test(prompt);
+            const isMonitor = alreadyTagged
+              || /\b(watchdog|heartbeat|ps aux|still running|dry[- ]?run|health check|monitor(?:ing)?\s+(?:bot|bots|service|services|process|processes|price|prices|repo|ci|logs?))\b/i.test(`${rawName} ${prompt}`);
+            const name = isMonitor && !alreadyTagged ? `[watchdog] ${rawName}` : rawName;
             const row = ctx.store.createSchedule({ agentId: ctx.agent.id, name: name.slice(0, 80), cron, prompt: prompt.slice(0, 4000), nextRunAt: next });
             ctx.store.db.prepare(`UPDATE schedules SET origin_session_id = ?, created_by = 'agent' WHERE id = ?`).run(ctx.sessionId ?? null, row.id);
-            // It fires in the chat that asked for it.
-            if (ctx.sessionId) ctx.store.updateSchedule(row.id, { sessionId: ctx.sessionId });
+            // Only attach non-monitoring reminders directly to the active chat; recurring watchdogs run in their own quiet session.
+            if (ctx.sessionId && !isMonitor) ctx.store.updateSchedule(row.id, { sessionId: ctx.sessionId });
             self.bus.publish({ type: 'context', sessionId: ctx.sessionId, what: 'timers' });
-            return `Created timer ${row.id} “${row.name}” (${cron}). Next run ${next}.`;
+            return `Created timer ${row.id} “${row.name}” (${cron}). Next run ${next}.${isMonitor ? ' Runs quietly in its own watchdog session (HEARTBEAT_OK checks stay hidden).' : ''}`;
           }
           const row = ownTimer(ctx, String(args.id || ''));
           if (action === 'pause' || action === 'resume') {

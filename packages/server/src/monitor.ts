@@ -59,7 +59,7 @@ export interface FalseSuccess { flagged: boolean; reason: string; failedTools: s
 const FILE_EDIT_TOOLS = new Set(['create_file', 'write_file', 'apply_patch', 'edit_file']);
 /** Claims success in the final reply after a failed tool call (or non-zero shell/git exit, or fabricated cited URL), without admitting the failure. */
 export function falseSuccess(steps: Pick<StepRow, 'kind' | 'name' | 'status' | 'error' | 'index' | 'output'>[], finalReply: string, runStatus: string): FalseSuccess {
-  const tools = steps.filter((step) => step.kind === 'tool' || step.kind === 'contract');
+  const tools = steps.filter((step) => step.kind === 'tool' || (step.kind === 'contract' && !['loop', 'verify', 'critic', 'distill'].includes(step.name)));
   const hasNonZeroExit = (step: Pick<StepRow, 'name' | 'output'>) => {
     if (step.name !== 'shell' && step.name !== 'git') return false;
     const out = typeof step.output === 'string' ? step.output : '';

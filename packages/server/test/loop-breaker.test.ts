@@ -4,7 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ToolCall } from '@local-agent/shared';
 import { buildApp } from '../src/app.js';
-import { stableJson } from '../src/engine.js';
+import { detectToolCycle, stableJson } from '../src/engine.js';
+import { falseSuccess } from '../src/monitor.js';
 import type { ModelProvider } from '../src/providers.js';
 
 const dirs: string[] = [];
@@ -82,6 +83,94 @@ describe('loop breaker', () => {
     const reads = built.store.listSteps(row.id).filter((s) => s.kind === 'tool' && s.name === 'read_file' && s.status === 'completed');
     expect(reads.length).toBe(2);
     expect(String(reads[1]!.output)).toContain('second');
+    await built.app.close();
+  });
+
+  it('catches multi-step alternating cycles, duplicate successful launch shell commands, and shell file slicing loops', () => {
+    const step = (name: string, args: Record<string, unknown>, exitedZero = true) => ({
+      sig: `${name}:${stableJson(args)}`,
+      name,
+      command: name === 'shell' ? String(args.command ?? '') : undefined,
+      exitedZero,
+    });
+
+    // 4-step A→B→C→D→A→B→C→D cycle
+    const cycleHist = [
+      step('shell', { command: 'echo 1' }),
+      step('shell', { command: 'echo 2' }),
+      step('shell', { command: 'echo 3' }),
+      step('shell', { command: 'echo 4' }),
+      step('shell', { command: 'echo 1' }),
+      step('shell', { command: 'echo 2' }),
+      step('shell', { command: 'echo 3' }),
+    ];
+    const hitCycle = detectToolCycle(cycleHist, step('shell', { command: 'echo 4' }));
+    expect(hitCycle).toMatchObject({ kind: 'cycle', block: true });
+
+    // Consecutive identical calls are NOT treated as alternating cycles
+    expect(detectToolCycle([step('read_file', { path: 'a.txt' }), step('read_file', { path: 'a.txt' }), step('read_file', { path: 'a.txt' })], step('read_file', { path: 'a.txt' }))).toBeNull();
+
+    // Duplicate successful mutating/launch shell command
+    const launchHist = [
+      step('shell', { command: 'nohup python3 bot.py &' }),
+      step('shell', { command: 'ps aux' }),
+    ];
+    expect(detectToolCycle(launchHist, step('shell', { command: 'nohup python3 bot.py &' }))).toMatchObject({ kind: 'repeat-shell', block: true });
+
+    // Shell cat/sed slicing loop on the same file
+    const sliceHist = [
+      step('shell', { command: 'sed -n "1,40p" guide.md' }),
+      step('shell', { command: 'sed -n "41,80p" guide.md' }),
+    ];
+    expect(detectToolCycle(sliceHist, step('shell', { command: 'sed -n "81,120p" guide.md' }))).toMatchObject({ kind: 'slice-loop', block: false });
+    expect(detectToolCycle([...sliceHist, step('shell', { command: 'sed -n "81,120p" guide.md' })], step('shell', { command: 'sed -n "121,160p" guide.md' }))).toMatchObject({ kind: 'slice-loop', block: true });
+  });
+
+  it('steer() unlocks noTools + resets loop state, falseSuccess ignores contract steps, and manage_timer isolates watchdogs', async () => {
+    const built = await setup();
+
+    // 1. falseSuccess ignores failed contract:loop steps
+    expect(falseSuccess([
+      { kind: 'contract', name: 'loop', status: 'failed', error: 'Stopped loop', index: 0, output: 'Stopped loop' },
+    ], 'Finished cleanly!', 'completed').flagged).toBe(false);
+
+    // 2. steer() clears noTools & loop on an active paused/running run
+    const fakeRun = built.store.createRun({
+      sessionId: built.session.id,
+      agentId: built.agent.id,
+      configVersion: 1,
+      cursor: { phase: 'model', turn: 4, noTools: true, loop: { sig: 'shell:x', count: 4 }, failStreak: { key: 'k', count: 4 } },
+    });
+    const steered = built.engine.steer(fakeRun.id, 'continue without looping');
+    expect(steered.cursor.noTools).toBe(false);
+    expect(steered.cursor.loop).toBeUndefined();
+    expect(steered.cursor.failStreak).toBeUndefined();
+    expect(steered.cursor.steering?.content).toBe('continue without looping');
+    expect(steered.cursor.loopFloor).toBe(0);
+
+    // 3. manage_timer isolates recurring monitoring/watchdog timers from the active chat session
+    const timer = built.engine.autonomy.tools().find((t) => t.name === 'manage_timer')!;
+    const ctx = {
+      agent: built.store.getAgent(built.agent.id)!,
+      workspace: '',
+      signal: new AbortController().signal,
+      store: built.store,
+      depth: 0,
+      sessionId: built.session.id,
+    } as never;
+    const out = await timer.execute({
+      action: 'create',
+      name: 'Bot Check',
+      cron: '0 * * * *',
+      prompt: 'Check if the bot dry-run is still running with ps aux',
+    }, ctx);
+    expect(out).toContain('[watchdog] Bot Check');
+    expect(out).toContain('watchdog session');
+    const created = built.store.listSchedules().find((s) => s.name === '[watchdog] Bot Check')!;
+    expect(created).toBeTruthy();
+    expect(created.sessionId).toBeNull();
+    expect(built.engine.autonomy.timersFor(built.session.id).map((s) => s.id)).toContain(created.id);
+
     await built.app.close();
   });
 });
