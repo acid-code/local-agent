@@ -1,6 +1,6 @@
 import { CuteArt } from '../components/CuteArt';
 import { isOwner } from '../lib/role';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Menu as DropMenu } from '../components/ui';
 import { ModelPicker, useUsableModels } from '../lib/models';
@@ -47,7 +47,7 @@ interface CheckItem { id: string; title: string; ok: boolean; detail: string; op
 const draftKey = (id: string) => `la-draft:${id}`;
 
 /** Messages per page when opening a chat; older ones load on scroll. */
-const PAGE = 150;
+const PAGE = 100;
 
 type OcrMode = 'auto' | 'printed' | 'handwriting' | 'off';
 const IMAGE_NAME = /\.(jpe?g|png|webp|heic|heif|tiff?|bmp|gif)$/i;
@@ -66,13 +66,14 @@ export function Chat() {
   const [liveTps, setLiveTps] = useState<number | null>(null);
   const [livePrefill, setLivePrefill] = useState<LivePrefillState | null>(null);
   const [liveToolOutputs, setLiveToolOutputs] = useState<Record<string, string>>({});
-  const streamMetricsRef = useRef<{ startedAt: number; chunks: number; chars: number }>({ startedAt: 0, chunks: 0, chars: 0 });
+  const streamMetricsRef = useRef<{ startedAt: number; chunks: number; chars: number; lastTpsAt: number }>({ startedAt: 0, chunks: 0, chars: 0, lastTpsAt: 0 });
   const resetLiveMetrics = () => {
-    streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0 };
+    streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0, lastTpsAt: 0 };
     setLiveTps(null);
     setLivePrefill(null);
   };
   const streamFlushRef = useRef<{ text: string; thinking: string; textTimer: number | null; thinkingTimer: number | null }>({ text: '', thinking: '', textTimer: null, thinkingTimer: null });
+  const toolOutputFlushRef = useRef<{ pending: Record<string, string>; timer: number | null }>({ pending: {}, timer: null });
   const [runId, setRunId] = useState<string | null>(null);
   const runIdRef = useRef<string | null>(null);
   runIdRef.current = runId;
@@ -226,7 +227,14 @@ export function Chat() {
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const currentRef = useRef<string | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   async function openSession(id: string, gate = openGate.current.begin()) {
+    // Flush any pending debounced draft for the chat we are leaving before switching.
+    if (currentRef.current && currentRef.current !== id) {
+      if (draftRef.current) localStorage.setItem(draftKey(currentRef.current), draftRef.current);
+      else localStorage.removeItem(draftKey(currentRef.current));
+    }
     // Restore this chat's unsent draft in the same render as the switch, so the save effect never wipes it.
     // Text typed while the first chat was still opening is kept, not wiped.
     const fromNothing = !currentRef.current;
@@ -269,7 +277,7 @@ export function Chat() {
         setRunStartedAt(data.live?.startedAt || null);
         setLiveToolOutputs(((data.live as { toolOutputs?: Record<string, string> } | null)?.toolOutputs) ?? {});
         setWaitInfo((data.live as { waitInfo?: unknown } | null)?.waitInfo ?? null);
-        streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0 };
+        streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0, lastTpsAt: 0 };
         setLiveTps(null);
         setLivePrefill((data.live as { prefill?: LivePrefillState | null } | null)?.prefill ?? null);
       } else if (runSession.current !== id) {
@@ -330,8 +338,8 @@ export function Chat() {
         setMiniAgents(ctx.helpers || []);
         const busy = (ctx.helpers || []).some((row) => row.status === 'running' || row.status === 'queued' || row.status === 'waiting');
         if (wasBusy && !busy) {
-          const data = await api<{ messages: Message[] }>(`/api/sessions/${id}`);
-          if (!stopped && currentRef.current === id) { setMessages((prev) => keepIdentity(prev, data.messages)); setHelperTick((value) => value + 1); }
+          const data = await api<{ messages: Message[] }>(`/api/sessions/${id}?limit=${PAGE}`);
+          if (!stopped && currentRef.current === id) { setMessages((prev) => keepIdentity(prev, mergeSnapshot(prev, data.messages))); setHelperTick((value) => value + 1); }
         }
         wasBusy = busy;
         if (busy) timer = window.setTimeout(() => void check(), 2500);
@@ -416,10 +424,14 @@ export function Chat() {
       setHasMore(page.hasMore);
     } catch (error) { toast(errorText(error), 'error'); } finally { setLoadingOlder(false); }
   }
-  // Keep an unsent draft per chat, so a reload or a failed send never loses it.
+  // Keep an unsent draft per chat (debounced to avoid synchronous IPC on every keystroke).
   useEffect(() => {
     if (!current) return;
-    if (draft) localStorage.setItem(draftKey(current), draft); else localStorage.removeItem(draftKey(current));
+    const id = current;
+    const timer = window.setTimeout(() => {
+      if (draft) localStorage.setItem(draftKey(id), draft); else localStorage.removeItem(draftKey(id));
+    }, 300);
+    return () => window.clearTimeout(timer);
   }, [draft, current]);
   useEffect(() => {
     if (isOwner()) api<{ scan: unknown; checklist: CheckItem[] }>('/api/discovery').then((data) => setChecklist(data.scan ? data.checklist || [] : [])).catch(() => undefined);
@@ -560,17 +572,24 @@ export function Chat() {
 
   useEffect(() => {
     if (!runId) return;
-    const source = new EventSource(`/api/runs/${runId}/events`);
+    const source = new EventSource(`/api/runs/${runId}/events?limit=${PAGE}`);
+    const clearFlushTimers = () => {
+      const buffer = streamFlushRef.current;
+      if (buffer.textTimer != null) window.clearTimeout(buffer.textTimer);
+      if (buffer.thinkingTimer != null) window.clearTimeout(buffer.thinkingTimer);
+      buffer.text = '';
+      buffer.thinking = '';
+      buffer.textTimer = null;
+      buffer.thinkingTimer = null;
+      const toolBuf = toolOutputFlushRef.current;
+      if (toolBuf.timer != null) window.clearTimeout(toolBuf.timer);
+      toolBuf.pending = {};
+      toolBuf.timer = null;
+    };
     source.onmessage = (event) => {
       const data = JSON.parse(event.data);
       if (data.type === 'snapshot') {
-        const buffer = streamFlushRef.current;
-        if (buffer.textTimer != null) window.clearTimeout(buffer.textTimer);
-        if (buffer.thinkingTimer != null) window.clearTimeout(buffer.thinkingTimer);
-        buffer.text = '';
-        buffer.thinking = '';
-        buffer.textTimer = null;
-        buffer.thinkingTimer = null;
+        clearFlushTimers();
         setSteps(data.steps || []);
         setStatus(data.statusDetail && data.run?.status === 'running' && /Waiting for memory|\(queued/i.test(String(data.statusDetail)) ? 'waiting' : (data.run?.status || ''));
         if (typeof data.streaming === 'string' && data.streaming) setStreaming(data.streaming);
@@ -580,12 +599,13 @@ export function Chat() {
         if (typeof data.phase === 'string') setLivePhase(data.phase);
         if (typeof data.startedAt === 'string' && data.startedAt) setRunStartedAt(data.startedAt);
         setWaitInfo(data.waitInfo ?? null);
-        streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0 };
+        streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0, lastTpsAt: 0 };
         setLiveTps(null);
         setLivePrefill((data.prefill as LivePrefillState | null | undefined) ?? null);
         setLiveToolOutputs((data.toolOutputs && typeof data.toolOutputs === 'object') ? (data.toolOutputs as Record<string, string>) : {});
         if (Array.isArray(data.messages) && data.run?.sessionId === currentRef.current) {
-          setMessages((prev) => (data.messages.length >= prev.length ? keepIdentity(prev, data.messages as Message[]) : prev));
+          setMessages((prev) => snapshotDiffers(prev, data.messages) ? keepIdentity(prev, mergeSnapshot(prev, data.messages as Message[])) : prev);
+          if (typeof data.hasMore === 'boolean') setHasMore((prev) => prev || data.hasMore);
         }
         // The run may have ended before this stream connected (e.g. it failed at once): show why.
         if (data.run?.status === 'failed' && data.run?.error) setRunError(String(data.run.error));
@@ -601,12 +621,12 @@ export function Chat() {
         }
       }
       if (data.type === 'prefill') {
-        streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0 };
+        streamMetricsRef.current = { startedAt: 0, chunks: 0, chars: 0, lastTpsAt: 0 };
         setLiveTps(null);
         setLivePrefill((data.prefill as LivePrefillState | null | undefined) ?? null);
       }
       if (data.type === 'token' || data.type === 'thinking') {
-        setLivePrefill(null);
+        setLivePrefill((prev) => (prev === null ? prev : null));
         const piece = String(data.text || '');
         const buffer = streamFlushRef.current;
         if (data.type === 'token') {
@@ -617,7 +637,7 @@ export function Chat() {
               buffer.text = '';
               buffer.textTimer = null;
               if (pending) setStreaming((value) => value + pending);
-            }, 45);
+            }, 60);
           }
         } else {
           buffer.thinking += piece;
@@ -627,7 +647,7 @@ export function Chat() {
               buffer.thinking = '';
               buffer.thinkingTimer = null;
               if (pending) setThinking((value) => value + pending);
-            }, 45);
+            }, 60);
           }
         }
         const nowMs = performance.now();
@@ -636,7 +656,8 @@ export function Chat() {
         m.chunks += 1;
         m.chars += piece.length;
         const elapsed = (nowMs - m.startedAt) / 1000;
-        if (elapsed >= 0.35) {
+        if (elapsed >= 0.35 && nowMs - m.lastTpsAt >= 250) {
+          m.lastTpsAt = nowMs;
           // Each SSE delta from llama-server/Ollama is ~1 token (or ~3.5 chars when coalesced).
           const estTokens = Math.max(m.chunks, Math.round(m.chars / 3.6));
           setLiveTps(Math.round((estTokens / elapsed) * 10) / 10);
@@ -658,16 +679,28 @@ export function Chat() {
       }
       if (data.type === 'tool_output' && data.toolCallId && typeof data.delta === 'string') {
         const callId = String(data.toolCallId);
-        const delta = data.delta;
-        setLiveToolOutputs((prev) => ({
-          ...prev,
-          [callId]: ((prev[callId] ?? '') + delta).slice(-32_000),
-        }));
+        const toolBuf = toolOutputFlushRef.current;
+        toolBuf.pending[callId] = ((toolBuf.pending[callId] ?? '') + data.delta).slice(-32_000);
+        if (toolBuf.timer == null) {
+          toolBuf.timer = window.setTimeout(() => {
+            const pending = toolBuf.pending;
+            toolBuf.pending = {};
+            toolBuf.timer = null;
+            const entries = Object.entries(pending);
+            if (!entries.length) return;
+            setLiveToolOutputs((prev) => {
+              const next = { ...prev };
+              for (const [id, chunk] of entries) next[id] = ((next[id] ?? '') + chunk).slice(-32_000);
+              return next;
+            });
+          }, 100);
+        }
       }
       if (data.type === 'message') {
         if (data.message?.sessionId && data.message.sessionId !== currentRef.current) return;
         if (data.message?.role === 'tool' && data.message?.toolCallId) {
           const cid = String(data.message.toolCallId);
+          delete toolOutputFlushRef.current.pending[cid];
           setLiveToolOutputs((prev) => {
             if (!(cid in prev)) return prev;
             const next = { ...prev };
@@ -720,6 +753,7 @@ export function Chat() {
       if (data.type === 'secret' && data.request) setSecret(data.request);
       if (data.type === 'approval' || (data.type === 'status' && data.status === 'awaiting_approval')) void loadAsks(runId);
       if (data.type === 'done') {
+        clearFlushTimers();
         setLoadingNote('');
         setLiveFocus('');
         setLivePhase('');
@@ -735,7 +769,7 @@ export function Chat() {
         source.close();
       }
     };
-    return () => source.close();
+    return () => { clearFlushTimers(); source.close(); };
   }, [runId, wake, runReconnect]);
 
   async function createChat(nextMode: 'chat' | 'code'): Promise<string | undefined> {
@@ -925,7 +959,38 @@ export function Chat() {
 
   const currentSession = sessions.find((session) => session.id === current) || (openedMeta?.id === current ? openedMeta : undefined);
   const pinnedName = modelPin ? models.find((model) => model.id === modelPin)?.name || modelPin : '';
-  const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant')?.id;
+  const agentsById = useMemo(() => new Map(agents.map((agent) => [agent.id, agent])), [agents]);
+  const lastAssistant = useMemo(() => [...messages].reverse().find((message) => message.role === 'assistant')?.id, [messages]);
+  const workExtras = useMemo(() => {
+    const editsByRun = new Map<string, string[]>();
+    for (const edit of edits) {
+      if (!edit.runId) continue;
+      const list = editsByRun.get(edit.runId);
+      if (list) list.push(edit.diff);
+      else editsByRun.set(edit.runId, [edit.diff]);
+    }
+    const helpersByRun = new Map<string, MiniAgentRow[]>();
+    for (const h of miniAgents) {
+      if (!h.parentRunId) continue;
+      const list = helpersByRun.get(h.parentRunId);
+      if (list) list.push(h);
+      else helpersByRun.set(h.parentRunId, [h]);
+    }
+    const map = new Map<string, { diffs: string[]; helpers: MiniAgentRow[] }>();
+    for (const item of items) {
+      if (item.kind !== 'work') continue;
+      const diffs: string[] = [];
+      const helpers: MiniAgentRow[] = [];
+      for (const id of item.runIds) {
+        const d = editsByRun.get(id);
+        if (d) diffs.push(...d);
+        const h = helpersByRun.get(id);
+        if (h) helpers.push(...h);
+      }
+      map.set(item.id, { diffs, helpers });
+    }
+    return map;
+  }, [items, edits, miniAgents]);
   const setupLeft = checklist.filter((item) => !item.optional && !item.ok);
   const agentRoot = (currentSession?.agentId || agents[0]?.id) ? `ws:${currentSession?.agentId || agents[0]?.id}` : null;
   function resolveEditTarget(rawLabel: string): { root: string; path: string } | null {
@@ -975,11 +1040,24 @@ export function Chat() {
       await openSession(data.message.sessionId);
     } catch (error) { toast(errorText(error, t('That message is gone.')), 'error'); }
   }
-  const citeHandlers: CiteHandlers = {
-    open: (cite) => void openCite(cite),
-    quoteCode: (code, sourceId) => addQuote({ ref: `msg:${sourceId}`, text: code.slice(0, 2000), label: t('code block') }),
+  const openCiteRef = useRef(openCite);
+  openCiteRef.current = openCite;
+  const addQuoteRef = useRef(addQuote);
+  addQuoteRef.current = addQuote;
+  const copyRef = useRef(copy);
+  copyRef.current = copy;
+  const retryRef = useRef(retry);
+  retryRef.current = retry;
+  const citeHandlers = useMemo<CiteHandlers>(() => ({
+    open: (cite) => { void openCiteRef.current(cite); },
+    quoteCode: (code, sourceId) => { addQuoteRef.current({ ref: `msg:${sourceId}`, text: code.slice(0, 2000), label: t('code block') }); },
     compactCode: isPhone,
-  };
+  }), [isPhone]);
+  const onQuoteMsg = useCallback((pick: QuotePick) => { addQuoteRef.current(pick); }, []);
+  const onCopyMsg = useCallback((id: string, text: string) => { void copyRef.current(id, text); }, []);
+  const onEditMsg = useCallback((text: string) => { setDraft(text); input.current?.focus(); }, []);
+  const onRetryMsg = useCallback(() => { retryRef.current(); }, []);
+  const onOpenFile = useCallback((id: string, anchor?: string) => { setViewer({ source: { kind: 'file', id }, anchor }); }, []);
   function onSelectText() {
     const sel = window.getSelection();
     const text = sel?.toString().trim() || '';
@@ -1422,63 +1500,35 @@ export function Chat() {
           {(() => { const indexOf = new Map(messages.map((m, i) => [m.id, i])); return items.map((item, itemIndex) => {
             if (item.kind === 'work') {
               const live = Boolean(active) && itemIndex === items.length - 1;
-              const runs = new Set(item.runIds);
-              const runHelpers = miniAgents.filter((h) => h.parentRunId && runs.has(h.parentRunId));
+              const extras = workExtras.get(item.id);
               const skills = live ? [] : savedSkills(item);
-              const view = <WorkGroupView key={item.id} group={item} live={live} liveThought={live && thoughtInGroup ? thinking : undefined} liveFocus={live ? liveFocus : undefined} livePhase={live ? livePhase : undefined} livePrefill={live ? livePrefill : null} liveToolOutputs={live ? liveToolOutputs : undefined} diffs={edits.filter((edit) => edit.runId && runs.has(edit.runId)).map((edit) => edit.diff)} helpers={runHelpers} onStopHelper={stopMiniAgent} />;
+              const view = <WorkGroupView key={item.id} group={item} live={live} liveThought={live && thoughtInGroup ? thinking : undefined} liveFocus={live ? liveFocus : undefined} livePhase={live ? livePhase : undefined} livePrefill={live ? livePrefill : null} liveToolOutputs={live ? liveToolOutputs : undefined} diffs={extras?.diffs ?? EMPTY_DIFFS} helpers={extras?.helpers ?? EMPTY_HELPERS} onStopHelper={stopMiniAgent} />;
               if (!skills.length) return view;
               return <div key={item.id}>{view}{skills.map((skill) => <SkillSavedNotice key={skill.slug} slug={skill.slug} version={skill.version} />)}</div>;
             }
             const message = item.message;
             const index = indexOf.get(message.id) ?? 0;
-            const speaker = message.agentId ? agents.find((agent) => agent.id === message.agentId) : undefined;
-            const fromAgent = message.role !== 'user' && message.role !== 'tool' && speaker;
+            const speaker = message.agentId ? agentsById.get(message.agentId) : undefined;
+            const fromAgent = message.role !== 'user' && message.role !== 'tool' && Boolean(speaker);
             // The persona mark and name show only on the first reply of a streak.
             let previous: Message | undefined;
             for (let i = index - 1; i >= 0; i -= 1) { if (messages[i]!.role !== 'tool') { previous = messages[i]; break; } }
             const streak = Boolean(fromAgent && previous && previous.role === 'assistant' && previous.agentId === message.agentId);
-            if (message.role === 'divider') return <div key={message.id} className="settings-divider" role="note"><span>{message.content}</span></div>;
-            if (message.role === 'tool') return <ToolCard key={message.id} name={message.toolName} content={message.content} />;
-            const calls = (message.toolCalls || []).map((call) => call.name).filter(Boolean);
-            if (message.role === 'assistant' && !message.content.trim() && calls.length) {
-              return <div key={message.id} className="tool-call-chip"><Wrench size={14} />{' '}{t('Calling')}{' '}{calls.join(', ')}…{message.routingNote && <span className="switch">{message.routingNote}</span>}</div>;
-            }
-            const [rawVisible, attached] = message.content.split(CONTEXT_MARK);
-            const pmsgMatch = (rawVisible || '').match(/^\[persona-message\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\|([^\]]*)\]\n?/);
-            const pmsg = pmsgMatch ? { id: pmsgMatch[1]!, kind: pmsgMatch[2]!, fromAgentId: pmsgMatch[3]!, fromName: pmsgMatch[4]!, fromSessionId: pmsgMatch[5] || '' } : null;
-            const visible = pmsg ? (rawVisible || '').slice(pmsgMatch![0].length) : (rawVisible || '');
-            const cites = citationsIn(visible || '').filter((cite) => cite.kind === 'file');
-            const helperNote = Boolean(message.routingNote?.startsWith('helper:'));
             return (
-            <article key={message.id} id={`m-${message.id}`} data-mid={message.id} title={message.createdAt ? fmt.dateTime(message.createdAt) : undefined} className={`${message.role === 'user' ? 'msg user' : fromAgent ? `msg from-agent${streak ? ' cont' : ''}` : 'msg'}${helperNote ? ' helper-result' : ''}${pmsg ? ' persona-msg' : ''}`} style={fromAgent ? { ['--accent' as string]: speaker.accent || '#e4b56a' } : undefined}>
-              {pmsg && (
-                <div className="persona-msg-head">
-                  <span>{t('From {0}', [pmsg.fromName])}</span>
-                  {pmsg.kind === 'handoff' && <span className="pill small">{t('Handoff')}</span>}
-                  {pmsg.fromAgentId && <Link className="link-button" to={`/?persona=${pmsg.fromAgentId}`}>{t('Open chat')}</Link>}
-                </div>
-              )}
-              {!pmsg && (fromAgent ? !streak && <div className="who"><Face agent={speaker} size={28} /><span className="meta">{speaker.emoji ? `${speaker.emoji} ` : ''}{speaker.name}</span></div> : message.role !== 'user' && message.role !== 'assistant' && <div className="meta"><span>{message.role}</span></div>)}
-              {message.routingNote && !helperNote && <div className="switch">{message.routingNote}</div>}
-              {message.thinking && (
-                <details className="thinking saved-thinking">
-                  <summary><Brain size={14} aria-hidden /> {t('Reasoning')}</summary>
-                  <div className="think" dir="auto">{message.thinking}</div>
-                </details>
-              )}
-              <div dir="auto"><Markdown text={visible || ''} sourceId={message.id} /></div>
-              {attached && <details className={attached.includes('### Text read from ') ? 'attached-note ocr-note' : 'attached-note'} open={attached.includes('### Text read from ') && attached.length < 3000}><summary className="faint">{attached.includes('### Text read from ') ? t('Text read from the photo') : <>{t('Context sent with this message (')}{Math.round(attached.length / 1000)}{t('k characters)')}</>}</summary><pre className={attached.includes('### Text read from ') ? 'tool-output ocr-text' : 'mono tool-output'} dir={attached.includes('### Text read from ') ? 'auto' : undefined}>{attached.slice(0, 4000)}{attached.length > 4000 ? '\n…' : ''}</pre></details>}
-              {cites.length > 0 && <div className="file-cards">{[...new Map(cites.map((c) => [c.kind === 'file' ? c.id : '', c])).values()].map((cite) => cite.kind === 'file' && <FileCard key={cite.id} id={cite.id} onOpen={() => setViewer({ source: { kind: 'file', id: cite.id }, anchor: cite.anchor })} />)}</div>}
-              {message.id !== 'local' && (
-                <div className="msg-actions">
-                  <button className="icon-btn" aria-label={t('Quote message')} title={t('Quote in your reply')} onClick={() => addQuote({ ref: `msg:${message.id}`, text: (visible || '').slice(0, 1200), label: message.role === 'user' ? t('your message') : 'reply' })}><Quote size={15} /></button>
-                  <button className="icon-btn" aria-label={t('Copy message')} title={t('Copy')} onClick={() => void copy(message.id, visible || '')}>{copied === message.id ? <Check size={15} /> : <Copy size={15} />}</button>
-                  {message.role !== 'user' && <button className={speakingId === message.id ? 'icon-btn on' : 'icon-btn'} aria-label={t('Read aloud')} title={speakingId === message.id ? t('Stop reading') : t('Read aloud')} onClick={() => { if (!speak(visible || '', { key: message.id, agentId: message.agentId ?? undefined })) toast(t('This browser cannot read aloud.'), 'error'); }}><Volume2 size={15} /></button>}
-                  {message.role === 'user' && <button className="icon-btn" aria-label={t('Edit as new message')} title={t('Edit into the box')} onClick={() => { setDraft(visible || ''); input.current?.focus(); }}><Pencil size={15} /></button>}
-                  {message.id === lastAssistant && !active && <button className="icon-btn" aria-label={t('Regenerate reply')} title={t('Ask again')} onClick={retry}><RotateCcw size={15} /></button>}
-                </div>
-              )}
-            </article>
+              <MessageRow
+                key={message.id}
+                message={message}
+                speaker={speaker}
+                streak={streak}
+                copied={copied === message.id}
+                speaking={speakingId === message.id}
+                canRetry={message.id === lastAssistant && !active}
+                onQuote={onQuoteMsg}
+                onCopy={onCopyMsg}
+                onEdit={onEditMsg}
+                onRetry={onRetryMsg}
+                onOpenFile={onOpenFile}
+              />
             );
           }); })()}
           {(streaming || (thinking && !thoughtInGroup)) && (
@@ -1873,7 +1923,72 @@ export function Chat() {
   );
 }
 
-function FileCard({ id, onOpen }: { id: string; onOpen: () => void }) {
+const EMPTY_DIFFS: string[] = [];
+const EMPTY_HELPERS: MiniAgentRow[] = [];
+
+interface MessageRowProps {
+  message: Message;
+  speaker?: Agent;
+  streak: boolean;
+  copied: boolean;
+  speaking: boolean;
+  canRetry: boolean;
+  onQuote: (pick: QuotePick) => void;
+  onCopy: (id: string, text: string) => void;
+  onEdit: (text: string) => void;
+  onRetry: () => void;
+  onOpenFile: (id: string, anchor?: string) => void;
+}
+
+/** Memoized message row: streaming tokens, TPS updates, and composer typing never re-render settled messages. */
+const MessageRow = memo(function MessageRow({ message, speaker, streak, copied, speaking, canRetry, onQuote, onCopy, onEdit, onRetry, onOpenFile }: MessageRowProps) {
+  if (message.role === 'divider') return <div className="settings-divider" role="note"><span>{message.content}</span></div>;
+  if (message.role === 'tool') return <ToolCard name={message.toolName} content={message.content} />;
+  const calls = (message.toolCalls || []).map((call) => call.name).filter(Boolean);
+  if (message.role === 'assistant' && !message.content.trim() && calls.length) {
+    return <div className="tool-call-chip"><Wrench size={14} />{' '}{t('Calling')}{' '}{calls.join(', ')}…{message.routingNote && <span className="switch">{message.routingNote}</span>}</div>;
+  }
+  const fromAgent = message.role !== 'user' && message.role !== 'tool' && Boolean(speaker);
+  const [rawVisible, attached] = message.content.split(CONTEXT_MARK);
+  const pmsgMatch = (rawVisible || '').match(/^\[persona-message\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\|([^\]]*)\]\n?/);
+  const pmsg = pmsgMatch ? { id: pmsgMatch[1]!, kind: pmsgMatch[2]!, fromAgentId: pmsgMatch[3]!, fromName: pmsgMatch[4]!, fromSessionId: pmsgMatch[5] || '' } : null;
+  const visible = pmsg ? (rawVisible || '').slice(pmsgMatch![0].length) : (rawVisible || '');
+  const cites = citationsIn(visible || '').filter((cite) => cite.kind === 'file');
+  const helperNote = Boolean(message.routingNote?.startsWith('helper:'));
+  return (
+    <article id={`m-${message.id}`} data-mid={message.id} title={message.createdAt ? fmt.dateTime(message.createdAt) : undefined} className={`${message.role === 'user' ? 'msg user' : fromAgent && speaker ? `msg from-agent${streak ? ' cont' : ''}` : 'msg'}${helperNote ? ' helper-result' : ''}${pmsg ? ' persona-msg' : ''}`} style={fromAgent && speaker ? { ['--accent' as string]: speaker.accent || '#e4b56a' } : undefined}>
+      {pmsg && (
+        <div className="persona-msg-head">
+          <span>{t('From {0}', [pmsg.fromName])}</span>
+          {pmsg.kind === 'handoff' && <span className="pill small">{t('Handoff')}</span>}
+          {pmsg.fromAgentId && <Link className="link-button" to={`/?persona=${pmsg.fromAgentId}`}>{t('Open chat')}</Link>}
+        </div>
+      )}
+      {!pmsg && (fromAgent && speaker ? !streak && <div className="who"><Face agent={speaker} size={28} /><span className="meta">{speaker.emoji ? `${speaker.emoji} ` : ''}{speaker.name}</span></div> : message.role !== 'user' && message.role !== 'assistant' && <div className="meta"><span>{message.role}</span></div>)}
+      {message.routingNote && !helperNote && <div className="switch">{message.routingNote}</div>}
+      {message.thinking && (
+        <details className="thinking saved-thinking">
+          <summary><Brain size={14} aria-hidden /> {t('Reasoning')}</summary>
+          <div className="think" dir="auto">{message.thinking}</div>
+        </details>
+      )}
+      <div dir="auto"><Markdown text={visible || ''} sourceId={message.id} /></div>
+      {attached && <details className={attached.includes('### Text read from ') ? 'attached-note ocr-note' : 'attached-note'} open={attached.includes('### Text read from ') && attached.length < 3000}><summary className="faint">{attached.includes('### Text read from ') ? t('Text read from the photo') : <>{t('Context sent with this message (')}{Math.round(attached.length / 1000)}{t('k characters)')}</>}</summary><pre className={attached.includes('### Text read from ') ? 'tool-output ocr-text' : 'mono tool-output'} dir={attached.includes('### Text read from ') ? 'auto' : undefined}>{attached.slice(0, 4000)}{attached.length > 4000 ? '\n…' : ''}</pre></details>}
+      {cites.length > 0 && <div className="file-cards">{[...new Map(cites.map((c) => [c.kind === 'file' ? c.id : '', c])).values()].map((cite) => cite.kind === 'file' && <FileCard key={cite.id} id={cite.id} anchor={cite.anchor} onOpen={onOpenFile} />)}</div>}
+      {message.id !== 'local' && (
+        <div className="msg-actions">
+          <button className="icon-btn" aria-label={t('Quote message')} title={t('Quote in your reply')} onClick={() => onQuote({ ref: `msg:${message.id}`, text: (visible || '').slice(0, 1200), label: message.role === 'user' ? t('your message') : 'reply' })}><Quote size={15} /></button>
+          <button className="icon-btn" aria-label={t('Copy message')} title={t('Copy')} onClick={() => onCopy(message.id, visible || '')}>{copied ? <Check size={15} /> : <Copy size={15} />}</button>
+          {message.role !== 'user' && <button className={speaking ? 'icon-btn on' : 'icon-btn'} aria-label={t('Read aloud')} title={speaking ? t('Stop reading') : t('Read aloud')} onClick={() => { if (!speak(visible || '', { key: message.id, agentId: message.agentId ?? undefined })) toast(t('This browser cannot read aloud.'), 'error'); }}><Volume2 size={15} /></button>}
+          {message.role === 'user' && <button className="icon-btn" aria-label={t('Edit as new message')} title={t('Edit into the box')} onClick={() => onEdit(visible || '')}><Pencil size={15} /></button>}
+          {canRetry && <button className="icon-btn" aria-label={t('Regenerate reply')} title={t('Ask again')} onClick={onRetry}><RotateCcw size={15} /></button>}
+        </div>
+      )}
+    </article>
+  );
+});
+
+const FileCard = memo(function FileCard({ id, anchor, onOpen }: { id: string; anchor?: string; onOpen: (id: string, anchor?: string) => void }) {
   const [meta, setMeta] = useState<FileMeta | null | undefined>(undefined);
   useEffect(() => { void fileMeta(id).then(setMeta); }, [id]);
   if (meta === null) return <div className="file-card missing"><FileText size={18} /><span className="faint">{t('File')}{' '}{id}{' '}{t('is gone.')}</span></div>;
@@ -1881,10 +1996,10 @@ function FileCard({ id, onOpen }: { id: string; onOpen: () => void }) {
   if (meta && kind === 'image') {
     return (
       <div className="file-card image-card">
-        <button className="file-card-main" onClick={onOpen} title={t('Preview')}><img src={rawUrl(id)} alt={meta.name} className="file-preview" loading="lazy" /></button>
+        <button className="file-card-main" onClick={() => onOpen(id, anchor)} title={t('Preview')}><img src={rawUrl(id)} alt={meta.name} className="file-preview" loading="lazy" /></button>
         <div className="image-card-bar">
           <span className="file-card-text"><strong className="ellipsis" dir="auto">{meta.name}</strong><span className="faint">{humanSize(meta.size)}</span></span>
-          <button className="icon-btn" aria-label={t('Preview')} title={t('Preview')} onClick={onOpen}><Eye size={16} /></button>
+          <button className="icon-btn" aria-label={t('Preview')} title={t('Preview')} onClick={() => onOpen(id, anchor)}><Eye size={16} /></button>
           <button className="icon-btn" aria-label={t('Download')} title={t('Download')} onClick={() => saveFile(rawUrl(id), meta.name, meta.mime)}><Download size={16} /></button>
         </div>
       </div>
@@ -1892,15 +2007,15 @@ function FileCard({ id, onOpen }: { id: string; onOpen: () => void }) {
   }
   return (
     <div className="file-card">
-      <button className="file-card-main" onClick={onOpen} title={t('Preview')}>
+      <button className="file-card-main" onClick={() => onOpen(id, anchor)} title={t('Preview')}>
         {meta && kind === 'image' ? <img src={rawUrl(id)} alt="" className="file-thumb" /> : <span className={`file-icon k-${kind}`}><FileText size={20} /></span>}
         <span className="file-card-text"><strong className="ellipsis" dir="auto">{meta?.name || t('Loading…')}</strong><span className="faint">{meta ? `${kind.toUpperCase()} · ${humanSize(meta.size)}` : ''}</span></span>
       </button>
-      <button className="icon-btn" aria-label={t('Preview')} title={t('Preview')} onClick={onOpen}><Eye size={16} /></button>
+      <button className="icon-btn" aria-label={t('Preview')} title={t('Preview')} onClick={() => onOpen(id, anchor)}><Eye size={16} /></button>
       <button className="icon-btn" aria-label={t('Download')} title={t('Download')} onClick={() => meta && saveFile(rawUrl(id), meta.name, meta.mime)}><Download size={16} /></button>
     </div>
   );
-}
+});
 
 /** "Saved skill X" under the steps that saved it, with Edit (opens Skills) and Delete. */
 function SkillSavedNotice({ slug, version }: { slug: string; version: number }) {
@@ -1918,7 +2033,7 @@ function SkillSavedNotice({ slug, version }: { slug: string; version: number }) 
   );
 }
 
-function ToolCard({ name, content }: { name?: string | null; content: string }) {
+const ToolCard = memo(function ToolCard({ name, content }: { name?: string | null; content: string }) {
   const sources = parseSources(name, content);
   return (
     <details className="tool-card">
@@ -1944,7 +2059,7 @@ function ToolCard({ name, content }: { name?: string | null; content: string }) 
       ) : <pre className="mono tool-output" dir="auto">{content}</pre>}
     </details>
   );
-}
+});
 
 function relativeTime(iso?: string): string {
   if (!iso) return '';

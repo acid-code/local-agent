@@ -1,5 +1,5 @@
-import { createContext, isValidElement, useContext, useEffect, useState, type ReactNode } from 'react';
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
+import { createContext, isValidElement, memo, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
@@ -8,6 +8,11 @@ import { AtSign, Check, ChevronDown, ChevronRight, Code2, Copy, CornerUpLeft, Fi
 import { fileMeta, linkCitations, parseCiteHref, type Cite } from '../lib/files';
 import { copyText } from '../lib/files';
 import { t } from '../i18n';
+
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS = [rehypeKatex, rehypeHighlight];
+const REHYPE_PLUGINS_STREAMING = [rehypeKatex];
+const markdownUrlTransform = (url: string) => (url.startsWith('#cite:') ? url : defaultUrlTransform(url));
 
 /** How citation chips and code-block quotes reach the chat. */
 export interface CiteHandlers { open: (cite: Cite) => void; quoteCode?: (code: string, sourceId: string) => void; compactCode?: boolean }
@@ -39,33 +44,36 @@ function textOf(node: ReactNode): string {
   return '';
 }
 
-export function Markdown({ text, streaming = false, sourceId }: { text: string; streaming?: boolean; sourceId?: string }) {
+export const Markdown = memo(function Markdown({ text, streaming = false, sourceId }: { text: string; streaming?: boolean; sourceId?: string }) {
   const handlers = useContext(CiteContext);
   const think = text.match(/^<think>([\s\S]*?)(<\/think>)?/);
   const body = think ? text.slice(think[0].length) : text;
+  const linked = useMemo(() => linkCitations(body), [body]);
+  const quoteCode = handlers?.quoteCode;
+  const components = useMemo<Components>(() => ({
+    a: ({ href, children }) => {
+      const cite = href ? parseCiteHref(href) : null;
+      if (cite) return <CiteChip cite={cite}>{children}</CiteChip>;
+      return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
+    },
+    pre: ({ children }) => <CodeBlock sourceId={streaming ? undefined : sourceId} onQuote={quoteCode}>{children}</CodeBlock>,
+  }), [streaming, sourceId, quoteCode]);
   return (
     <div className={streaming ? 'caret' : undefined}>
       {think && <div className="think">{think[1]}</div>}
       <div className="prose">
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkMath]}
-          rehypePlugins={[rehypeKatex, rehypeHighlight]}
-          urlTransform={(url) => (url.startsWith('#cite:') ? url : defaultUrlTransform(url))}
-          components={{
-            a: ({ href, children }) => {
-              const cite = href ? parseCiteHref(href) : null;
-              if (cite) return <CiteChip cite={cite}>{children}</CiteChip>;
-              return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
-            },
-            pre: ({ children }) => <CodeBlock sourceId={streaming ? undefined : sourceId} onQuote={handlers?.quoteCode}>{children}</CodeBlock>,
-          }}
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={streaming ? REHYPE_PLUGINS_STREAMING : REHYPE_PLUGINS}
+          urlTransform={markdownUrlTransform}
+          components={components}
         >
-          {linkCitations(body) || (streaming ? '' : '…')}
+          {linked || (streaming ? '' : '…')}
         </ReactMarkdown>
       </div>
     </div>
   );
-}
+});
 
 function CodeBlock({ children, sourceId, onQuote }: { children: ReactNode; sourceId?: string; onQuote?: (code: string, sourceId: string) => void }) {
   const handlers = useContext(CiteContext);

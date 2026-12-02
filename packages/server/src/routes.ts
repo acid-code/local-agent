@@ -1369,15 +1369,20 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
     const id = (req.params as { id: string }).id;
     const run = store.getRun(id);
     if (!run || ownerOf(store, 'run', id) !== me(req)) return reply.code(404).send({ error: 'Run not found.' });
+    const rawLimit = Number((req.query as { limit?: string }).limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 150;
     reply.hijack();
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-    const send = (event: unknown) => reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+    reply.raw.write('retry: 1000\n\n');
+    const send = (event: unknown) => { try { reply.raw.write(`data: ${JSON.stringify(event)}\n\n`); } catch { /* closed */ } };
     const live = engine.getLiveStream(id);
+    const page = store.pageMessages(run.sessionId, limit);
     send({
       type: 'snapshot',
       run: store.getRun(id),
       steps: store.listSteps(id),
-      messages: store.listMessages(run.sessionId),
+      messages: page.messages,
+      hasMore: page.hasMore,
       streaming: live?.text ?? '',
       thinking: live?.thinking ?? '',
       statusDetail: live?.detail ?? '',
@@ -1389,7 +1394,7 @@ export function registerRoutes(app: FastifyInstance, ctx: Ctx) {
       toolOutputs: live?.toolOutputs ?? {},
     });
     const off = bus.subscribeRun(id, send);
-    const beat = setInterval(() => reply.raw.write(': ping\n\n'), 15000);
+    const beat = setInterval(() => { try { reply.raw.write(': ping\n\n'); } catch { /* closed */ } }, 15000);
     req.raw.on('close', () => { clearInterval(beat); off(); });
   });
   // One chat's live feed: a snapshot on every (re)connect, then that chat's run events, whichever device or timer

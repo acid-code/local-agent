@@ -103,6 +103,22 @@ describe('chat live feed', () => {
     expect((snap.messages as { content: string }[]).map((m) => m.content)).toContain('sent while this laptop slept');
   });
 
+  it('paginates /api/runs/:id/events snapshot messages with ?limit=', async () => {
+    const { app, store, cookie, agent, chat } = await setup();
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const run = store.createRun({ sessionId: chat.id, agentId: agent.id, configVersion: 1, cursor: { phase: 'model' } as never });
+    store.updateRun(run.id, { status: 'running' });
+    for (let i = 1; i <= 4; i += 1) {
+      store.insertMessage({ sessionId: chat.id, role: i % 2 ? 'user' : 'assistant', content: `msg-${i}`, toolCallId: null, toolName: null, toolCalls: null, agentId: i % 2 ? null : agent.id, runId: null, imageUrl: null, routingNote: null } as never);
+    }
+    const res = await fetch(`${address}/api/runs/${run.id}/events?limit=2`, { headers: { cookie: `la_session=${cookie}` } });
+    expect(res.status).toBe(200);
+    const [snap] = await readEvents(res, 1);
+    expect(snap.type).toBe('snapshot');
+    expect(snap.hasMore).toBe(true);
+    expect((snap.messages as { content: string }[]).map((m) => m.content)).toEqual(['msg-3', 'msg-4']);
+  });
+
   it('refuses other accounts and unknown chats', async () => {
     const { app, chat } = await setup();
     const address = await app.listen({ port: 0, host: '127.0.0.1' });
