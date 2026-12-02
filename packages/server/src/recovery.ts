@@ -8,7 +8,7 @@ import { falseSuccess } from './monitor.js';
  */
 export const MAX_RECOVERY_ROUNDS = 2;
 
-export const HONESTY_RULE = '\n\nTool errors & self-check: if a tool returns an error, that step did not happen — fix the cause and retry, try another tool, or report plainly what failed. Never claim you cannot do something when you have a tool for it (such as make_slides for .pptx, read_image_text for OCR, generate_image for images, web_search for web lookup, create_tool for building reusable custom tools, or propose_skill/run_skill_script for reusable skills & tools). Before finalizing any non-trivial answer, double-check your own work, verify outputs, and loop to fix any gaps.';
+export const HONESTY_RULE = '\n\nTool errors & self-check: if a tool returns an error, that step did not happen — fix the cause and retry, try another tool, or report plainly what failed. Never claim you cannot do something when you have a tool for it (such as make_slides for .pptx, read_image_text for OCR, generate_image for images, web_search for web lookup, create_tool for building reusable custom tools, or propose_skill/run_skill_script for reusable skills & tools). Before finalizing any non-trivial answer, double-check your own work, verify outputs, and loop to fix any gaps. Never trust training memory for current APIs, versions, prices, URLs, or recent facts — verify with web_search first.';
 
 export const EFFICIENCY_RULE = '\n\nExecution efficiency & hygiene: batch independent tool calls in one turn (multiple read_file/apply_patch calls together, or chain related shell commands with &&) instead of one tool per turn. Never waste a solo turn just updating plan — call plan alongside real work. If you run the same 3+ command workflow more than once (e.g. build+sign+zip), package it once with create_tool so future runs do it in 1 call. Never commit binary build artifacts (*.apk, *.zip, *.gz, *.keystore) to git — keep them in .gitignore.';
 
@@ -40,9 +40,99 @@ export function recoveryHint(tool: string, error: string): string {
   if (tool === 'web_fetch' && /(403|401|429|503|forbidden|denied|blocked|timeout|timed out|etimedout|fetch failed|empty)/.test(e)) routes.push('try the browse tool (live browser) instead — many websites block plain HTTP fetch');
   if (/invalid|schema|expected|required|parse|json|argument|unknown option|usage:/.test(e)) routes.push('the arguments were wrong: fix them per the error and retry once');
   if (/exit (code )?[1-9]|exited with|non-zero|command failed/.test(e)) routes.push('read the command output above, fix the cause, and retry once');
+  const looksLikeApiOrSdkDrift =
+    /(?:attributeerror|importerror|modulenotfounderror|unexpected keyword argument|has no attribute|cannot import name|is not a function|deprecated|removed in|unknown parameter|invalid parameter|unprocessable entity|\b422\b|\b410\b)/i.test(error)
+    || (/(?:\b400\b|\b404\b)/.test(e) && /(?:https?:\/\/|\bapi\b|\bendpoint\b|\bstatus\b|\bhttp\b|\brest\b|\bgraphql\b|\bclob\b|\bcurl\b)/i.test(error));
+  if (looksLikeApiOrSdkDrift) {
+    routes.push('this API or library may have changed — call web_search for the current official docs/changelog instead of guessing parameters from memory');
+  }
   if (/blocked by guardrails|read-only mode|denied by the owner|not allowed to call/.test(e)) return '\n[recovery] This was refused on purpose. Do not retry it; tell the user what you could not do, or find a safe alternative.';
   if (!routes.length) routes.push('retry once with a fix, try another tool, or report the failure');
   return `\n[recovery] ${tool} failed, so this step did not happen. Next: ${routes.join('; ')}. Do not tell the user it worked.`;
+}
+
+const WEB_LOOKUP_TOOLS = new Set(['web_search', 'web_fetch', 'browse']);
+const LOCAL_EVIDENCE_TOOLS = new Set(['kb_search', 'read_file', 'grep', 'glob', 'list_dir', 'shell']);
+const FRESHNESS_PROMPT_RE = /\b(latest|newest|current(?:ly)?|today|right now|up[- ]to[- ]date|recent(?:ly)?|this (?:year|month|week)|as of|news|price|pricing|cost|fee|fees|exchange rate|release(?:d)?|changelog|deprecated|still (?:works?|supported|available|active)|fact[- ]?check|verify online|check online|look up)\b|\b202[5-9]\b|(?:עדכני|מחיר(?:ים)?|עמלה|עמלות|חדשות|גרסה אחרונה|בדוק באינטרנט|תבדוק באינטרנט|אונליין|אמת באינטרנט)/i;
+const EXTERNAL_CLAIM_RE = /\b(?:as of 202[4-9]|currently (?:costs?|charges?|supports?|requires?|uses?|is at|trades? at)|the latest version (?:of [^\n.,]{1,40} )?is|deprecated in|rate limit is \d|pricing (?:is|starts at)|fee is \$?\d)/i;
+const LOCAL_OR_EXAMPLE_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|host\.docker\.internal|example\.com|example\.org)(?:[:/]|$)/i;
+
+function stepText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value == null) return '';
+  try { return JSON.stringify(value); } catch { return ''; }
+}
+
+/** Returns a short reason when a reply asserts unverified external URLs or time-sensitive claims without web lookup. */
+export function hasUnverifiedExternalClaim(
+  reply: string,
+  steps: Pick<StepRow, 'kind' | 'name' | 'status' | 'output' | 'error'>[],
+): string | null {
+  const doneTools = steps.filter((s) => s.kind === 'tool' && s.status === 'completed' && !s.error);
+  const evidenceText = doneTools.map((s) => stepText(s.output)).join('\n');
+  const urls = reply.match(/https?:\/\/[^\s)>\]"'`]+/gi) ?? [];
+  for (const rawUrl of urls) {
+    const cleanUrl = rawUrl.replace(/[.,;:!?]+$/, '');
+    if (LOCAL_OR_EXAMPLE_URL_RE.test(cleanUrl)) continue;
+    if (!evidenceText.includes(cleanUrl)) {
+      return 'draft cites external URL(s) without checking online';
+    }
+  }
+  if (EXTERNAL_CLAIM_RE.test(reply)) {
+    return 'draft asserts time-sensitive external facts from memory';
+  }
+  return null;
+}
+
+/**
+ * Checks whether a non-tool final draft should bounce once for web verification before reaching the user.
+ * Applies to all personas with `web_search` on time-sensitive/external queries or unverified external claims,
+ * plus Researcher personas on non-trivial ungrounded replies.
+ */
+export function needsFreshWebCheck(opts: {
+  userPrompt: string;
+  draftReply: string;
+  steps: Pick<StepRow, 'kind' | 'name' | 'status' | 'output' | 'error'>[];
+  availableTools: string[];
+  isResearcher?: boolean;
+}): { reason: string; note: string } | null {
+  if (!opts.availableTools.includes('web_search') || !opts.draftReply.trim()) return null;
+  const prompt = opts.userPrompt.trim();
+  if (prompt.length < 12 || /^(hi|hello|hey|thanks|thank you|ok|okay|שלום|היי|תודה)[!.\s?]*$/i.test(prompt)) {
+    return null;
+  }
+  const doneTools = opts.steps.filter((s) => s.kind === 'tool' && s.status === 'completed' && !s.error);
+  if (doneTools.some((s) => WEB_LOOKUP_TOOLS.has(s.name))) return null;
+
+  const claimReason = hasUnverifiedExternalClaim(opts.draftReply, doneTools);
+  if (claimReason) {
+    return {
+      reason: claimReason,
+      note: `\n\nFACT-CHECK REQUIREMENT: Your draft relies on external or time-sensitive claims without checking online (${claimReason}). Call web_search (and web_fetch/browse for official docs if needed) right now to verify against current sources before answering, cite verified URLs, and mark anything you could not confirm as unverified.`,
+    };
+  }
+
+  let promptNeedsFresh = !/\bwhat time is it\b|מה השעה/i.test(prompt) && FRESHNESS_PROMPT_RE.test(prompt);
+  if (promptNeedsFresh && doneTools.some((s) => LOCAL_EVIDENCE_TOOLS.has(s.name))) {
+    const explicitOnlineOrExternal = /\b(online|web|internet|news|price|pricing|fee|fees|exchange rate|fact[- ]?check|verify online|check online|look up)\b|(?:בדוק באינטרנט|תבדוק באינטרנט|אונליין|מחיר|עמלה|חדשות)/i.test(prompt);
+    if (!explicitOnlineOrExternal) promptNeedsFresh = false;
+  }
+  const substantiveDraft = opts.draftReply.trim().length >= 45 || /\d|https?:\/\/|%|₪|\$|€|\bv\d/i.test(opts.draftReply);
+  if (promptNeedsFresh && (opts.isResearcher || substantiveDraft)) {
+    return {
+      reason: 'time-sensitive/external question answered without web_search',
+      note: '\n\nFACT-CHECK REQUIREMENT: The user asked for current or external information, but you answered without calling web_search. Call web_search right now with a focused query to verify current facts and gather sources before writing your final answer.',
+    };
+  }
+
+  if (opts.isResearcher && !doneTools.some((s) => LOCAL_EVIDENCE_TOOLS.has(s.name))) {
+    return {
+      reason: 'researcher must search first',
+      note: '\n\nRESEARCHER REQUIREMENT: You answered without calling web_search. Call web_search right now with a focused query to verify current facts and gather sources before writing your final answer.',
+    };
+  }
+
+  return null;
 }
 
 /** Checks a final reply. `retry` means send it back to the model with `note`; `footer` means append it to the reply. */

@@ -57,7 +57,7 @@ import { CrashError, InterruptedToolError, StopError, clampText, now } from './u
 import type { Vault } from './vault.js';
 import { cleanupHebrew } from './hebrew-cleanup.js';
 import { LONG_TASK_STEPS, MAX_TASK_ROUNDS, TASKS_HINT, completeFinalReplyTask, enterPlanModeTool, exitPlanModeTool, openTasks, tasksNote, tasksTool } from './tasks.js';
-import { EFFICIENCY_RULE, HONESTY_RULE, checkFinalReply, recoveryHint } from './recovery.js';
+import { EFFICIENCY_RULE, HONESTY_RULE, checkFinalReply, hasUnverifiedExternalClaim, needsFreshWebCheck, recoveryHint } from './recovery.js';
 import { createToolTool, loadCustomTools } from './custom-tools.js';
 import { auditDeliverables, runFastCritic } from './critic.js';
 import { distillCompletedRun } from './distill.js';
@@ -1737,20 +1737,21 @@ export class Engine {
     const cost = ((usage.inputTokens * (model.priceIn ?? 0)) + (usage.outputTokens * (model.priceOut ?? 0))) / 1_000_000;
     const note = [current.cursor.switched ? current.cursor.routingReason : '', built.cutNote].filter(Boolean).join(' ') || null;
     text = this.vault.redact(text);
-    // Researcher persona: automatically enforce web_search on turn 0 when answering a substantive question without having searched yet.
+    // Proactively verify time-sensitive/external queries and unverified external claims online before finalizing.
     const speakerContract = contractForAgent(agent.name);
     const isResearcher = speakerContract?.slug === 'researcher' || agent.templateId === 'researcher';
-    if (!emptyAnswerFailed && !toolCalls?.length && text.trim() && isResearcher && !current.cursor.researchRetried && tools.some((t) => t.name === 'web_search')) {
-      const userPrompt = this.userText(run).trim();
-      const trivial = userPrompt.length < 12 || /^(hi|hello|hey|thanks|thank you|ok|okay|שלום|היי|תודה)[!.\s?]*$/i.test(userPrompt);
-      const alreadySearched = this.store.listSteps(run.id).some((s) => s.kind === 'tool' && (
-        s.name === 'web_search' || s.name === 'web_fetch' || s.name === 'browse' || s.name === 'kb_search'
-        || s.name === 'read_file' || s.name === 'grep' || s.name === 'glob' || s.name === 'list_dir' || s.name === 'shell'
-      ));
-      if (!trivial && !alreadySearched && maxSteps - current.cursor.turn > 1) {
-        this.store.updateStep(step.id, { status: 'completed', output: { text, discarded: 'researcher must search first' }, tokensIn: usage.inputTokens, tokensOut: usage.outputTokens, costUsd: cost, latencyMs: Date.now() - started, endedAt: now() });
+    if (!emptyAnswerFailed && !toolCalls?.length && text.trim() && !current.cursor.researchRetried && !current.cursor.noTools && maxSteps - current.cursor.turn > 1) {
+      const freshCheck = needsFreshWebCheck({
+        userPrompt: this.userText(run),
+        draftReply: text,
+        steps: this.store.listSteps(run.id),
+        availableTools: tools.map((t) => t.name),
+        isResearcher,
+      });
+      if (freshCheck) {
+        this.store.updateStep(step.id, { status: 'completed', output: { text, discarded: freshCheck.reason }, tokensIn: usage.inputTokens, tokensOut: usage.outputTokens, costUsd: cost, latencyMs: Date.now() - started, endedAt: now() });
         this.bus.publish({ type: 'step', runId: run.id, step: this.store.getStep(step.id) });
-        this.store.addStep({ runId: run.id, kind: 'contract', name: 'auto-search', status: 'completed', input: { turn: current.cursor.turn }, output: 'Prompted Researcher to call web_search before answering.', toolCallId: null, turn: current.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: null, startedAt: now() });
+        this.store.addStep({ runId: run.id, kind: 'contract', name: 'auto-search', status: 'completed', input: { turn: current.cursor.turn, reason: freshCheck.reason }, output: `Prompted ${agent.name} to verify via web_search (${freshCheck.reason}).`, toolCallId: null, turn: current.cursor.turn, tokensIn: 0, tokensOut: 0, latencyMs: 0, costUsd: 0, error: null, startedAt: now() });
         const fresh = this.store.getRun(run.id)!;
         this.store.updateRun(run.id, {
           cursor: {
@@ -1761,7 +1762,7 @@ export class Engine {
             researchRetried: true,
             recovery: {
               rounds: current.cursor.recovery?.rounds ?? 0,
-              note: '\n\nRESEARCHER REQUIREMENT: You answered without calling web_search. Call web_search right now with a focused query to verify current facts and gather sources before writing your final answer.',
+              note: freshCheck.note,
             },
           },
           inputTokens: fresh.inputTokens + usage.inputTokens,
@@ -1802,7 +1803,10 @@ export class Engine {
         let critic = auditDeliverables(allSteps, text);
         const doneTools = allSteps.filter((s) => s.kind === 'tool' && s.status === 'completed');
         const substantive = doneTools.length >= 4 && doneTools.some((s) => ['write_file', 'create_file', 'apply_patch', 'edit_file', 'share_file'].includes(s.name));
-        const fast = critic.verdict === 'pass' && substantive && (!process.env.VITEST || process.env.LA_CRITIC === '1') ? this.routerModel() : undefined;
+        const canWebSearch = tools.some((t) => t.name === 'web_search');
+        const didWebLookup = doneTools.some((s) => s.name === 'web_search' || s.name === 'web_fetch' || s.name === 'browse');
+        const needsFactAudit = canWebSearch && !didWebLookup && text.trim().length >= 250 && Boolean(hasUnverifiedExternalClaim(text, doneTools));
+        const fast = critic.verdict === 'pass' && (substantive || needsFactAudit) && (!process.env.VITEST || process.env.LA_CRITIC === '1') ? this.routerModel() : undefined;
         if (fast) {
           const fastProvRow = this.store.getProvider(fast.providerId);
           if (fastProvRow) {
@@ -1812,6 +1816,8 @@ export class Engine {
               draftReply: text,
               taste: agent.memoryEnabled ? combinedMemory(this.store, agent.id, 'taste', { ownerId: agent.ownerId || OWNER_ID, dataDir: this.libraryDir }) : '',
               lessons: agent.memoryEnabled ? combinedMemory(this.store, agent.id, 'lessons', { ownerId: agent.ownerId || OWNER_ID, dataDir: this.libraryDir }) : '',
+              todayIso: (run.startedAt || new Date().toISOString()).slice(0, 10),
+              canWebSearch,
               provider: this.providerOverride ? this.providerOverride(fast) : providerFor(fast, fastProvRow, this.fetchImpl),
               modelApiName: fast.apiName,
               signal,

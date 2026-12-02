@@ -68,7 +68,15 @@ export function auditDeliverables(steps: Pick<StepRow, 'kind' | 'name' | 'status
   return { verdict, score, blockers, warnings, source: 'deterministic', efficiencyNote };
 }
 
-function buildCriticDigest(userRequest: string, steps: StepRow[], draftReply: string, taste?: string, lessons?: string): string {
+function buildCriticDigest(
+  userRequest: string,
+  steps: StepRow[],
+  draftReply: string,
+  taste?: string,
+  lessons?: string,
+  todayIso?: string,
+  canWebSearch?: boolean,
+): string {
   const done = steps.filter((s) => s.kind === 'tool' && s.status === 'completed');
   const edited = done
     .filter((s) => ['write_file', 'create_file', 'apply_patch', 'edit_file'].includes(s.name))
@@ -83,18 +91,30 @@ function buildCriticDigest(userRequest: string, steps: StepRow[], draftReply: st
       const exitMatch = out.match(/^exit \d+/m)?.[0] ?? 'ok';
       return `- ${cmd} => ${exitMatch} | tail: ${out.slice(-160).replace(/\s+/g, ' ')}`;
     });
+  const webLookups = done
+    .filter((s) => s.name === 'web_search' || s.name === 'web_fetch' || s.name === 'browse')
+    .slice(-8)
+    .map((s) => {
+      const inp = s.input as { query?: unknown; url?: unknown } | null;
+      const target = String(inp?.query ?? inp?.url ?? '').slice(0, 120);
+      return `- ${s.name}(${target})`;
+    });
   const shared = done
     .filter((s) => s.name === 'share_file')
     .map((s) => String(s.output ?? '').slice(0, 120));
   return [
+    `CURRENT DATE: ${todayIso || new Date().toISOString().slice(0, 10)}`,
     `USER REQUEST:\n${userRequest.slice(0, 400)}`,
     taste?.trim() ? `USER QUALITY STANDARDS (TASTE):\n${taste.trim().slice(0, 700)}` : '',
     lessons?.trim() ? `KNOWN PITFALLS (LESSONS):\n${lessons.trim().slice(0, 700)}` : '',
     edited.length ? `EDITED FILES:\n${[...new Set(edited)].slice(0, 12).join(', ')}` : '',
     shells.length ? `RECENT COMMANDS:\n${shells.join('\n')}` : '',
+    canWebSearch !== false || webLookups.length > 0
+      ? `WEB LOOKUPS:\n${webLookups.length ? webLookups.join('\n') : 'none (no online search or fetch was performed)'}`
+      : '',
     shared.length ? `SHARED FILES:\n${shared.join('\n')}` : '',
     `DRAFT REPLY:\n${draftReply.slice(0, 900)}`,
-  ].filter(Boolean).join('\n\n').slice(0, 3200);
+  ].filter(Boolean).join('\n\n').slice(0, 3400);
 }
 
 /** Parse strict JSON verdict from fast critic output; returns null if malformed. */
@@ -121,11 +141,13 @@ export async function runFastCritic(opts: {
   draftReply: string;
   taste?: string;
   lessons?: string;
+  todayIso?: string;
+  canWebSearch?: boolean;
   provider: ModelProvider;
   modelApiName: string;
   signal?: AbortSignal;
 }): Promise<CriticResult> {
-  const digest = buildCriticDigest(opts.userRequest, opts.steps, opts.draftReply, opts.taste, opts.lessons);
+  const digest = buildCriticDigest(opts.userRequest, opts.steps, opts.draftReply, opts.taste, opts.lessons, opts.todayIso, opts.canWebSearch);
   const timeout = opts.signal
     ? AbortSignal.any([opts.signal, AbortSignal.timeout(15_000)])
     : AbortSignal.timeout(15_000);
@@ -139,7 +161,7 @@ export async function runFastCritic(opts: {
       messages: [
         {
           role: 'system',
-          content: 'You are a strict QA reviewer checking an AI engineer run before it reaches the user. Respond ONLY with valid JSON: {"verdict":"pass"|"revise","score":1-10,"blockers":[],"warnings":[]}. Only return verdict="revise" with concrete blockers for real functional failures, untested broken builds/commands, missing user requirements, violations of explicit USER QUALITY STANDARDS (TASTE) or KNOWN PITFALLS (LESSONS), or unverified claims. Never nitpick formatting, prose style, or minor extras.',
+          content: 'You are a strict QA reviewer checking an AI engineer run before it reaches the user. Respond ONLY with valid JSON: {"verdict":"pass"|"revise","score":1-10,"blockers":[],"warnings":[]}. Only return verdict="revise" with concrete blockers for real functional failures, untested broken builds/commands, missing user requirements, violations of explicit USER QUALITY STANDARDS (TASTE) or KNOWN PITFALLS (LESSONS), or unverified claims. When WEB LOOKUPS is "none" and the draft asserts specific current/external facts from memory (API endpoints/parameters, library or model versions, prices/fees, platform limits, recent events, or external URLs not backed by tool output), return verdict="revise" with a concrete blocker naming the claim to verify via web_search. Never nitpick formatting, prose style, or minor extras.',
         },
         { role: 'user', content: digest },
       ],
