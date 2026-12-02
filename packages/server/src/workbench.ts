@@ -109,7 +109,7 @@ export class Workbench {
     command: string,
     cwd: string,
     timeoutMs = 5 * 60_000,
-    opts?: { onOutput?: (chunk: string) => void },
+    opts?: { onOutput?: (chunk: string) => void; env?: Record<string, string> },
   ): Promise<{ output: string; code: number } | null> {
     const inside = this.containerPath(cwd);
     if (!inside) return null;

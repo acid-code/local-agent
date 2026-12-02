@@ -372,14 +372,25 @@ export class DockerCtl {
     cmd: string[],
     workingDir: string,
     timeoutMs = 5 * 60_000,
-    opts?: { onOutput?: (chunk: string) => void },
+    opts?: { onOutput?: (chunk: string) => void; env?: Record<string, string> },
   ): Promise<{ output: string; code: number }> {
     const container = this.api().getContainer(name);
     const timeoutSecs = timeoutMs > 0 && Number.isFinite(timeoutMs) ? Math.max(1, Math.ceil(timeoutMs / 1000)) : 0;
     const wrappedCmd = timeoutSecs > 0
       ? ['sh', '-c', 't="$1"; shift; if command -v timeout >/dev/null 2>&1; then exec timeout -k 5 "$t" "$@"; else exec "$@"; fi', '_', String(timeoutSecs), ...cmd]
       : cmd;
-    const exec = await container.exec({ Cmd: wrappedCmd, WorkingDir: workingDir, AttachStdout: true, AttachStderr: true });
+    const envList = opts?.env
+      ? Object.entries(opts.env)
+          .filter(([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === 'string')
+          .map(([k, v]) => `${k}=${v}`)
+      : [];
+    const exec = await container.exec({
+      Cmd: wrappedCmd,
+      WorkingDir: workingDir,
+      AttachStdout: true,
+      AttachStderr: true,
+      ...(envList.length ? { Env: envList } : {}),
+    });
     const startedAt = Date.now();
     const stream = await exec.start({ hijack: true, stdin: false });
     const chunks: Buffer[] = [];

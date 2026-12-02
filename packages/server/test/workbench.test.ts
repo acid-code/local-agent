@@ -15,9 +15,12 @@ import {
   wrapCommand,
 } from '../src/workbench.js';
 import { DockerCtl, StreamDemuxer } from '../src/docker.js';
+import { Store } from '../src/db.js';
+import { toolsFor, type ToolContext } from '../src/tools.js';
+import { Vault } from '../src/vault.js';
 
 function fakeDocker() {
-  const execCalls: { name: string; cmd: string[]; cwd: string; timeoutMs: number }[] = [];
+  const execCalls: { name: string; cmd: string[]; cwd: string; timeoutMs: number; env?: Record<string, string> }[] = [];
   const startedSpecs: any[] = [];
   let running = false;
   let exists = false;
@@ -29,8 +32,8 @@ function fakeDocker() {
     start: vi.fn(async () => { running = true; }),
     startDetached: vi.fn(async (spec: any) => { startedSpecs.push(spec); exists = true; running = true; return 'wb-1'; }),
     stop: vi.fn(async () => { running = false; }),
-    exec: vi.fn(async (name: string, cmd: string[], cwd: string, timeoutMs = 60_000) => {
-      execCalls.push({ name, cmd, cwd, timeoutMs });
+    exec: vi.fn(async (name: string, cmd: string[], cwd: string, timeoutMs = 60_000, opts?: { env?: Record<string, string> }) => {
+      execCalls.push({ name, cmd, cwd, timeoutMs, env: opts?.env });
       if (cmd[2]?.includes('printf "node=')) {
         return { output: 'node=v22.13.0\npython=Python 3.12.7\nuv=uv 0.5.11\n', code: 0 };
       }
@@ -319,5 +322,122 @@ describe('shared workbench', () => {
     expect(res.code).toBe(0);
     expect(streamed.join('')).toBe('step 1\nstep 2\n');
     expect(res.output).toBe('step 1\nstep 2\n');
+  });
+
+  it('forwards vault env through Workbench.run, DockerCtl.exec, and sandboxed shell (workbench + ephemeral)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'la-wb-env-'));
+    const ws = path.join(tmp, 'workspaces');
+    const agentWs = path.join(ws, 'coder');
+    fs.mkdirSync(agentWs, { recursive: true });
+
+    // 1. Workbench.run forwards opts.env to docker.exec
+    const { docker, execCalls } = fakeDocker();
+    const wb = new Workbench(docker, ws, () => null);
+    await wb.run('env', agentWs, 10_000, { env: { POLYMARKET_API_KEY: 'secret-123' } });
+    const envExec = execCalls.find((c) => c.cmd[2]?.includes('env'));
+    expect(envExec?.env).toEqual({ POLYMARKET_API_KEY: 'secret-123' });
+
+    // 2. DockerCtl.exec passes valid Env entries to container.exec and drops invalid keys
+    const recordedExecSpecs: any[] = [];
+    const ctl = new DockerCtl(undefined, { DOCKER_HOST: 'tcp://127.0.0.1:2375' });
+    (ctl as any).client = {
+      getContainer: () => ({
+        exec: async (spec: any) => {
+          recordedExecSpecs.push(spec);
+          return {
+            start: async () => {
+              const s = new PassThrough();
+              queueMicrotask(() => { s.end(); });
+              return s;
+            },
+            inspect: async () => ({ ExitCode: 0 }),
+          };
+        },
+      }),
+    };
+    await ctl.exec(WORKBENCH_NAME, ['env'], '/workspaces/coder', 10_000, {
+      env: { POLYMARKET_API_KEY: 'secret-123', 'BAD-KEY': 'nope' },
+    });
+    expect(recordedExecSpecs[0]?.Env).toEqual(['POLYMARKET_API_KEY=secret-123']);
+
+    // 3. shell tool passes ctx.secretEnv() into workbench.run and ephemeral docker.runCollect
+    const store = new Store(':memory:');
+    const agent = store.createAgent({
+      name: 'Coder',
+      description: '',
+      systemPrompt: 'code',
+      toolAllowlist: ['shell'],
+      workspacePath: agentWs,
+    });
+    const shellTool = toolsFor(['shell']).find((t) => t.name === 'shell')!;
+    const wbRun = vi.fn(async () => ({ output: 'ok', code: 0 }));
+    const ctxWb = {
+      agent,
+      workspace: agentWs,
+      signal: new AbortController().signal,
+      docker: { available: () => true } as unknown as DockerCtl,
+      workbench: { run: wbRun, containerPath: () => '/workspaces/coder' } as unknown as Workbench,
+      fetchImpl: fetch,
+      searxngUrl: '',
+      sandbox: 'docker-or-host',
+      store,
+      depth: 0,
+      secretEnv: () => ({ POLYMARKET_API_KEY: 'secret-123', POLYMARKET_SIGNER_ADDRESS: '0xabc' }),
+    } as unknown as ToolContext;
+    await shellTool.execute({ command: 'echo ok' }, ctxWb);
+    expect(wbRun).toHaveBeenCalledWith('echo ok', agentWs, expect.any(Number), expect.objectContaining({
+      env: { POLYMARKET_API_KEY: 'secret-123', POLYMARKET_SIGNER_ADDRESS: '0xabc' },
+    }));
+
+    const ephemeralSpecs: any[] = [];
+    const ctxEphemeral = {
+      agent,
+      workspace: agentWs,
+      signal: new AbortController().signal,
+      docker: {
+        available: () => true,
+        hasImage: async () => true,
+        runCollect: vi.fn(async (spec: any) => { ephemeralSpecs.push(spec); return { output: 'ok', code: 0 }; }),
+      } as unknown as DockerCtl,
+      workbench: null,
+      fetchImpl: fetch,
+      searxngUrl: '',
+      sandbox: 'docker-or-host',
+      store,
+      depth: 0,
+      secretEnv: () => ({ POLYMARKET_API_KEY: 'secret-123', 'BAD=KEY': 'skip' }),
+    } as unknown as ToolContext;
+    await shellTool.execute({ command: 'echo ok' }, ctxEphemeral);
+    expect(ephemeralSpecs[0]?.Env).toEqual(['POLYMARKET_API_KEY=secret-123']);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('Vault.envFor resolves newest/agent-scoped secret on duplicates and skips corrupt rows', () => {
+    const store = new Store(':memory:');
+    const vault = new Vault(store, Buffer.alloc(32, 7));
+    vault.put({ name: 'POLYMARKET_KEY', value: 'old-global', scope: 'global', actor: 'owner' });
+    // Insert a second global row with newer secret & a corrupt row directly
+    vault.put({ name: 'POLYMARKET_API_KEY', value: 'valid-key', scope: 'global', actor: 'owner' });
+    store.db.prepare('INSERT INTO secrets (id, name, handle, nonce, ciphertext, scope, scope_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'sec_dup_newer', 'POLYMARKET_KEY', 'secret:POLYMARKET_KEY', ...(() => {
+        const s = vault.sealText('new-global');
+        return [s.nonce, s.ciphertext];
+      })(), 'global', null, '2026-12-02T20:00:00Z',
+    );
+    store.db.prepare('INSERT INTO secrets (id, name, handle, nonce, ciphertext, scope, scope_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'sec_corrupt', 'BROKEN_KEY', 'secret:BROKEN_KEY', 'badnonce', 'badcipher', 'global', null, '2026-12-02T20:00:01Z',
+    );
+    const agentSecret = vault.put({ name: 'POLYMARKET_KEY', value: 'agent-override', scope: 'agent', scopeId: 'agt_1', actor: 'owner' });
+    expect(agentSecret.name).toBe('POLYMARKET_KEY');
+
+    const envGlobalOnly = vault.envFor('agt_other', 'run:1');
+    expect(envGlobalOnly.POLYMARKET_KEY).toBe('new-global');
+    expect(envGlobalOnly.POLYMARKET_API_KEY).toBe('valid-key');
+    expect(envGlobalOnly.BROKEN_KEY).toBeUndefined();
+
+    const envScopedAgent = vault.envFor('agt_1', 'run:2');
+    expect(envScopedAgent.POLYMARKET_KEY).toBe('agent-override');
+    expect(envScopedAgent.POLYMARKET_API_KEY).toBe('valid-key');
   });
 });

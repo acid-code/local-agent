@@ -448,7 +448,7 @@ export const BUILTIN_TOOLS: Tool[] = [
   },
   {
     name: 'shell',
-    description: 'Run a shell command (hard limit: 4,000 characters; 64 KB captured output). Runs in the shared workbench container (Debian, node 22, python3, git). Never embed large files or heredocs (cat << EOF) in shell — use write_file (with append=true for chunks) or apply_patch, then run short commands.',
+    description: 'Run a shell command (hard limit: 4,000 characters; 64 KB captured output). Runs in the shared workbench container (Debian, node 22, python3, git). Owner vault secrets are injected automatically as env vars ($SECRET_NAME / os.environ) — never search disk or ps for a vault process; call request_secret if a needed key is missing. Never embed large files or heredocs (cat << EOF) in shell — use write_file (with append=true for chunks) or apply_patch, then run short commands.',
     parameters: obj({
       command: { type: 'string' },
       cwd: { type: 'string', description: 'Project label (e.g. "local-agent") or "workspace". Your command already starts in that project root — do not cd into /data/repos/....' },
@@ -488,10 +488,12 @@ export const BUILTIN_TOOLS: Tool[] = [
       const cmdTimeoutMs = typeof args.timeout_sec === 'number' && Number.isFinite(args.timeout_sec)
         ? Math.min(900_000, Math.max(10_000, Math.round(args.timeout_sec * 1000)))
         : shellTimeoutMs();
+      const secrets = ctx.secretEnv?.() ?? {};
       if (ctx.sandbox !== 'host' && ctx.docker.available() && ctx.workbench && workbenchEnabled()) {
         const shellId = ctx.computer?.startShell({ runId: ctx.runId ?? null, persona: ctx.agent.name, command });
         try {
           const result = await ctx.workbench.run(effectiveCommand, cwd, cmdTimeoutMs, {
+            env: secrets,
             onOutput: (chunk) => {
               ctx.onOutput?.(chunk);
               if (shellId) ctx.computer?.appendShellOutput(shellId, chunk);
@@ -516,10 +518,14 @@ export const BUILTIN_TOOLS: Tool[] = [
         const image = await pickShellImage(cwd, ctx.docker);
         const shellBin = image.startsWith('alpine') ? 'sh' : 'bash';
         const containerCmd = rewriteSandboxCommand(command, cwd);
+        const envList = Object.entries(secrets)
+          .filter(([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === 'string')
+          .map(([k, v]) => `${k}=${v}`);
         const result = await ctx.docker.runCollect({
           Image: image,
           Cmd: [shellBin, '-lc', containerCmd],
           WorkingDir: '/work',
+          ...(envList.length ? { Env: envList } : {}),
           Labels: { 'local-agent.role': 'shell', 'local-agent.agent': ctx.agent.id },
           HostConfig: {
             AutoRemove: false,

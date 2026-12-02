@@ -118,12 +118,14 @@ export class Vault {
   envFor(agentId: string, actor: string): Record<string, string> {
     const rows = this.store.db.prepare(`SELECT * FROM secrets WHERE revoked_at IS NULL AND (
       scope = 'global' OR (scope = 'agent' AND scope_id = ?) OR scope = 'mcp'
-    )`).all(agentId) as Record<string, unknown>[];
+    ) ORDER BY CASE WHEN scope = 'global' THEN 0 ELSE 1 END, rowid ASC`).all(agentId) as Record<string, unknown>[];
     const env: Record<string, string> = {};
     for (const row of rows) {
       if (row.scope === 'mcp') continue;
-      env[String(row.name)] = open(this.key, String(row.nonce), String(row.ciphertext));
-      this.audit(String(row.id), 'inject', actor);
+      try {
+        env[String(row.name)] = open(this.key, String(row.nonce), String(row.ciphertext));
+        this.audit(String(row.id), 'inject', actor);
+      } catch { /* skip corrupt row so other vault secrets still inject cleanly */ }
     }
     return env;
   }
