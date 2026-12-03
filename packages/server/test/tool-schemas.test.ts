@@ -9,7 +9,7 @@ import { argumentsError } from '../src/engine.js';
 import { shareFileTool, findContextTool } from '../src/files.js';
 import { ocrTool, understandImageTool } from '../src/ocr.js';
 import { repoMemoryTool, repoSearchTool } from '../src/repo-brain.js';
-import { repoSyncTool } from '../src/repos.js';
+import { matchRepos, repoSyncTool } from '../src/repos.js';
 import { tasksTool, enterPlanModeTool, exitPlanModeTool } from '../src/tasks.js';
 import { BUILTIN_TOOLS, kbSearchTool, loadSkillTool, setFocusTool, toolsFor, type ToolContext } from '../src/tools.js';
 import { vercelTools } from '../src/vercel.js';
@@ -130,5 +130,20 @@ describe('tool schemas the model sees', () => {
     }
     expect((toolParameters('grep') as { required?: string[] }).required).toEqual(['pattern']);
     expect(Object.keys((toolParameters('shell') as { properties?: Props }).properties ?? {})).toContain('use_vpn');
+  });
+
+  it('includes resolved workbench shell path hint from write_file and avoids plan-stage lock on post-edit verification prompts', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'la-shell-hint-'));
+    dirs.push(dir);
+    const ctx = {
+      workspace: dir,
+      workbench: { containerPath: (full: string) => `/workspaces/assistant/${path.relative(dir, full)}` },
+    } as unknown as ToolContext;
+    const out = await toolOf('write_file').execute({ path: 'workbench/test_cb.py', content: 'print(1)\n' }, ctx);
+    expect(out).toContain('[shell path: /workspaces/assistant/workbench/test_cb.py]');
+
+    const repos = [{ label: 'bot-dry-run-test', path: '/data/workspaces/projects/bot-dry-run-test' }];
+    expect(matchRepos('Changes already applied to bot-dry-run-test (do NOT overwrite) — run verification checks', repos).wantsChange).toBe(false);
+    expect(matchRepos('Fix the bug in bot-dry-run-test', repos).wantsChange).toBe(true);
   });
 });

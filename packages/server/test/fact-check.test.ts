@@ -8,6 +8,7 @@ import { runFastCritic } from '../src/critic.js';
 import type { StepRow } from '../src/db.js';
 import type { ModelProvider } from '../src/providers.js';
 import { HONESTY_RULE, falseInability, hasUnverifiedExternalClaim, needsFreshWebCheck, recoveryHint } from '../src/recovery.js';
+import { routeToolsWithFastModel } from '../src/tool-router.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -36,8 +37,10 @@ function mkStep(partial: Partial<StepRow> & Pick<StepRow, 'kind' | 'name' | 'sta
 class ScriptProvider implements ModelProvider {
   steps: { text?: string; toolCalls?: ToolCall[] }[] = [];
   prompts: ChatMessage[][] = [];
-  async *complete(req: { messages: ChatMessage[] }) {
+  reqs: { keepAlive?: string | number; numCtx?: number }[] = [];
+  async *complete(req: { messages: ChatMessage[]; keepAlive?: string | number; numCtx?: number }) {
     this.prompts.push(req.messages);
+    this.reqs.push({ keepAlive: req.keepAlive, numCtx: req.numCtx });
     const step = this.steps.shift() ?? { text: 'ok' };
     if (step.text) yield { type: 'token' as const, text: step.text };
     yield {
@@ -177,6 +180,19 @@ describe('proactive fact-checking & freshness', () => {
     });
     const digest2 = String(prov2.prompts[0]?.[1]?.content ?? '');
     expect(digest2).toContain('WEB LOOKUPS:\n- web_search(polymarket fee 2026)');
+    expect(prov.reqs[0]).toEqual({ keepAlive: '45s', numCtx: 8192 });
+
+    const provRouter = new ScriptProvider();
+    provRouter.steps = [{ text: '{"tools":["manage_routine"],"skills":[]}' }];
+    await routeToolsWithFastModel({
+      provider: provRouter as unknown as ModelProvider,
+      modelApiName: 'qwen3.5:4b',
+      request: 'check back in 10 minutes',
+      workspaces: [],
+      discoverable: [{ name: 'manage_routine', description: 'Check-ins', parameters: {}, mutates: () => true, approval: () => null, async execute() { return ''; } }],
+      skills: [],
+    });
+    expect(provRouter.reqs[0]).toEqual({ keepAlive: '45s', numCtx: 4096 });
   });
 
   it('bounces a non-Researcher persona once to run web_search when answering a current question from memory', async () => {

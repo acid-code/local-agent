@@ -128,6 +128,8 @@ export async function routeToolsWithFastModel(input: {
       }),
       think: false,
       noThink: true,
+      keepAlive: '45s',
+      numCtx: 4096,
       maxTokens: 180,
       signal: AbortSignal.timeout(timeoutMs),
     })) {

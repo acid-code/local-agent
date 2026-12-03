@@ -157,6 +157,8 @@ export async function runFastCritic(opts: {
       model: opts.modelApiName,
       signal: timeout,
       noThink: true,
+      keepAlive: '45s',
+      numCtx: 8192,
       maxTokens: 320,
       messages: [
         {

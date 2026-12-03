@@ -221,7 +221,7 @@ class OllamaProvider implements ModelProvider {
         messages: req.messages.map(toOllama),
         tools: req.tools?.length ? req.tools.map((tool) => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters } })) : undefined,
         think: req.noThink || req.effort === 'off' ? false : req.effort ? true : req.think || undefined,
-        keep_alive: req.keepAlive ?? '30m',
+        keep_alive: req.keepAlive ?? '2m',
         options: { num_ctx: req.numCtx ?? 32768, ...(req.maxTokens ? { num_predict: req.maxTokens } : {}) },
       }),
     });

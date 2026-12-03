@@ -15,6 +15,7 @@ export interface SharedRepo {
 
 const LABEL = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const CHANGE = /\b(change|edit|fix|implement|add|remove|refactor|commit|push|pull|patch|update|bug|feature|wire|rename|delete|rewrite)\b/i;
+const ALREADY_CHANGED_OR_NO_EDIT = /\b(?:changes?\s+(?:already|were)\s+applied|do\s+not\s+(?:edit|modify|overwrite|change|revert)|don'?t\s+(?:edit|modify|overwrite|change|revert))\b/i;
 const LOCK_MS = 3 * 60 * 1000;
 
 export function isSmallEdit(text: string): boolean {
@@ -79,7 +80,7 @@ export function matchRepos(text: string, repos: { label: string; path: string }[
     const names = base.toLowerCase() === repo.label ? [repo.label] : [repo.label, base];
     return names.some((name) => new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(text));
   });
-  const wantsChange = CHANGE.test(text) && (mentioned.length > 0 || (all && repos.length > 0));
+  const wantsChange = !ALREADY_CHANGED_OR_NO_EDIT.test(text) && CHANGE.test(text) && (mentioned.length > 0 || (all && repos.length > 0));
   return { projects: all && wantsChange ? repos : mentioned, wantsChange };
 }
 

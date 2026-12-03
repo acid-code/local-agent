@@ -3029,7 +3029,7 @@ export class Engine {
       const release = lane ? await this.gpuGate.acquire(lane, sig) : null;
       let out = '';
       try {
-        for await (const event of provider.complete({ model: target.apiName, messages: [{ role: 'user', content: prompt }], paceMs: 0, signal: sig, noThink: true, sampling: samplingFor(`${target.apiName} ${target.name}`, { thinking: false, task: 'general' }), maxTokens: Math.max(1536, Math.ceil(prompt.length / 2)) })) {
+        for await (const event of provider.complete({ model: target.apiName, messages: [{ role: 'user', content: prompt }], paceMs: 0, signal: sig, noThink: true, keepAlive: '45s', numCtx: 8192, sampling: samplingFor(`${target.apiName} ${target.name}`, { thinking: false, task: 'general' }), maxTokens: Math.max(1536, Math.ceil(prompt.length / 2)) })) {
           if (event.type === 'token') out += event.text;
         }
       } finally {
@@ -3106,7 +3106,7 @@ export class Engine {
           const release = lane ? await this.gpuGate.acquire(lane, sig) : null;
           let out = '';
           try {
-            for await (const event of provider.complete({ model: model.apiName, messages: [{ role: 'user', content: prompt }], paceMs: 0, noThink: true, sampling: samplingFor(`${model.apiName} ${model.name}`, { thinking: false, task: 'general' }), maxTokens: 40, signal: sig })) {
+            for await (const event of provider.complete({ model: model.apiName, messages: [{ role: 'user', content: prompt }], paceMs: 0, noThink: true, keepAlive: '45s', numCtx: 4096, sampling: samplingFor(`${model.apiName} ${model.name}`, { thinking: false, task: 'general' }), maxTokens: 40, signal: sig })) {
               if (event.type === 'token') out += event.text;
             }
           } finally {
@@ -3169,7 +3169,7 @@ export class Engine {
       const lane = this.localGpuLane(model, 'background');
       const release = lane ? await this.gpuGate.acquire(lane, timer) : null;
       try {
-        for await (const event of provider.complete({ model: model.apiName, messages: [{ role: 'user', content: prompt }], paceMs: 0, noThink: true, sampling: samplingFor(`${model.apiName} ${model.name}`, { thinking: false, task: 'general' }), maxTokens: Math.min(280, maxTokensFor({ thinking: false, side: true })), signal: timer })) {
+        for await (const event of provider.complete({ model: model.apiName, messages: [{ role: 'user', content: prompt }], paceMs: 0, noThink: true, keepAlive: '45s', numCtx: 8192, sampling: samplingFor(`${model.apiName} ${model.name}`, { thinking: false, task: 'general' }), maxTokens: Math.min(280, maxTokensFor({ thinking: false, side: true })), signal: timer })) {
           if (event.type === 'token') text += event.text;
         }
       } finally {
@@ -3190,7 +3190,7 @@ export class Engine {
       const lane = this.localGpuLane(model, 'background');
       const release = lane ? await this.gpuGate.acquire(lane, sig) : null;
       try {
-        for await (const event of provider.complete({ model: model.apiName, messages: [{ role: 'user', content: prompt }], paceMs: 0, noThink: true, sampling: samplingFor(`${model.apiName} ${model.name}`, { thinking: false, task: 'general' }), maxTokens: maxTokensFor({ thinking: false, side: true }), signal: sig })) {
+        for await (const event of provider.complete({ model: model.apiName, messages: [{ role: 'user', content: prompt }], paceMs: 0, noThink: true, keepAlive: '45s', numCtx: 8192, sampling: samplingFor(`${model.apiName} ${model.name}`, { thinking: false, task: 'general' }), maxTokens: maxTokensFor({ thinking: false, side: true }), signal: sig })) {
           if (event.type === 'token') text += event.text;
         }
       } finally {

@@ -308,9 +308,11 @@ async function writeWorkspaceTarget(args: Record<string, unknown>, ctx: ToolCont
       }).catch(() => '')
     : '';
   const labelRel = `${hit.label ? `${hit.label}/` : ''}${path.relative(hit.root, hit.full)}`;
+  const containerLoc = ctx.workbench?.containerPath(hit.full);
+  const pathHint = containerLoc && containerLoc !== labelRel ? ` [shell path: ${containerLoc}]` : '';
   return append
-    ? `Appended ${content.length} bytes to ${labelRel} (total ${next.length} bytes).`
-    : `${verb} ${labelRel} (${next.length} bytes).${diag}`;
+    ? `Appended ${content.length} bytes to ${labelRel} (total ${next.length} bytes).${pathHint}`
+    : `${verb} ${labelRel} (${next.length} bytes).${pathHint}${diag}`;
 }
 
 /** True when a shell call will run inside a Docker container (workbench or ephemeral) scoped to the workspace/projects. */

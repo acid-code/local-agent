@@ -248,6 +248,8 @@ export class HeartbeatLoop {
         model: fastModel.apiName,
         signal: AbortSignal.timeout(15_000),
         noThink: true,
+        keepAlive: '45s',
+        numCtx: 8192,
         maxTokens: 320,
         messages: [
           {
