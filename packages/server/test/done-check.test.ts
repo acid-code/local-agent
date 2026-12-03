@@ -56,7 +56,26 @@ describe('acceptance checks from the plan', () => {
     const first = doneCheck(steps, 'All done.', 0, 5, ['shell'], ['`npm test` passes']);
     expect(first).toMatchObject({ action: 'retry' });
     expect((first as { note: string }).note).toMatch(/ACCEPTANCE CHECKS/);
+    expect((first as { note: string }).note).toMatch(/never run python\/shell snippets to test built-in agent tools/i);
     const asked = [...steps, step(3, 'verify', {}, 'contract', 'completed', 'Sent back: Acceptance checks not verified (1)')];
     expect(doneCheck(asked, 'All done.', 1, 5, ['shell'], ['`npm test` passes']).action).toBe('ok');
+  });
+
+  it('ignores scratch workbench/tmp edits for prior repo checks and satisfies backticked built-in tools', async () => {
+    const { unmetChecks } = await import('../src/recovery.js');
+    const checks = ['`python3 -m py_compile` passes', '`repo_memory` updated'];
+    const withScratch = [
+      step(1, 'plan', { items: ['x'], checks }),
+      step(2, 'shell', { command: 'python3 -m py_compile backend/config.py' }, 'tool', 'completed', 'exit 0\n'),
+      step(3, 'write_file', { path: 'workbench/test_cb.py', content: 'print(1)\n' }),
+      step(4, 'repo_memory', { action: 'update', repo: 'bot-dry-run-test' }, 'tool', 'completed', 'Saved.'),
+    ];
+    expect(unmetChecks(withScratch, checks, true)).toEqual([]);
+
+    const withProjectEdit = [
+      ...withScratch,
+      step(5, 'write_file', { path: 'backend/core/signals.py', content: '# updated' }),
+    ];
+    expect(unmetChecks(withProjectEdit, checks, true)).toEqual(['`python3 -m py_compile` passes']);
   });
 });

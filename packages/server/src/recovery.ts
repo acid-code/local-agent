@@ -237,7 +237,7 @@ export function doneCheck(steps: StepRow[], reply: string, rounds: number, turns
   if (pending.length && !alreadyAsked(steps, 'Acceptance checks')) {
     return {
       action: 'retry', reason: `Acceptance checks not verified (${pending.length})`,
-      note: `\n\nACCEPTANCE CHECKS: your plan said the work is done when these hold, and they are not verified yet:\n${pending.map((item) => `- ${item}`).join('\n')}\nRun the commands (after your last edit) and check the rest, fix what fails, then answer with each check and its result (pass/fail).`,
+      note: `\n\nACCEPTANCE CHECKS: your plan said the work is done when these hold, and only these unchecked item(s) still need verification:\n${pending.map((item) => `- ${item}`).join('\n')}\nVerify ONLY the item(s) listed above (do not re-run already-passing checks, and never run python/shell snippets to test built-in agent tools like repo_memory or manage_routine). Fix anything that fails, then summarize the results.`,
     };
   }
   return { action: 'ok' };
@@ -248,18 +248,31 @@ export function checkCommands(check: string): string[] {
   return [...check.matchAll(/`([^`]+)`/g)].map((match) => match[1]!.trim()).filter(Boolean);
 }
 
+const SCRATCH_PATH_RE = /(?:^|\/)(?:workbench|tmp)\//i;
+
+function isScratchEdit(step: Pick<StepRow, 'name' | 'input'>): boolean {
+  const paths = editedPathsFromInput(step.name, step.input);
+  return paths.length > 0 && paths.every((p) => SCRATCH_PATH_RE.test(p.replace(/^[ab]\//, '')));
+}
+
 /**
- * Checks not verified yet. A check with a command needs a successful shell run containing that command after the
- * last edit; a check without one needs the run to have done something after the plan (any completed tool step).
+ * Checks not verified yet. A check with a command needs either a matching completed built-in tool call (after the plan)
+ * or a successful shell run containing that command after the last project-file edit (ignoring scratch files under workbench/ or /tmp/);
+ * a check without a backticked command needs at least one completed non-plan tool step after the plan.
  */
 export function unmetChecks(steps: Pick<StepRow, 'kind' | 'name' | 'status' | 'input' | 'output' | 'error' | 'index'>[], checks: string[], canRun: boolean): string[] {
   const done = steps.filter((step) => step.kind === 'tool' && step.status === 'completed' && !step.error);
-  const lastEdit = Math.max(-1, ...done.filter((step) => EDIT_TOOLS.has(step.name)).map((step) => step.index));
+  const lastProjectEdit = Math.max(-1, ...done.filter((step) => EDIT_TOOLS.has(step.name) && !isScratchEdit(step)).map((step) => step.index));
   const planAt = Math.max(-1, ...done.filter((step) => step.name === 'plan' && Array.isArray((step.input as { checks?: unknown })?.checks)).map((step) => step.index));
-  const okShell = done.filter((step) => step.name === 'shell' && step.index > lastEdit && !/^exit [1-9]\d*\b/m.test(typeof step.output === 'string' ? step.output : ''));
+  const okShell = done.filter((step) => step.name === 'shell' && step.index > lastProjectEdit && !/^exit [1-9]\d*\b/m.test(typeof step.output === 'string' ? step.output : ''));
   return checks.filter((check) => {
     const commands = checkCommands(check);
-    if (commands.length) return canRun && !commands.every((command) => okShell.some((step) => String((step.input as { command?: unknown })?.command ?? '').includes(command)));
+    if (commands.length) {
+      return canRun && !commands.every((command) => (
+        done.some((step) => step.name === command && step.index > planAt)
+        || okShell.some((step) => String((step.input as { command?: unknown })?.command ?? '').includes(command))
+      ));
+    }
     return !done.some((step) => step.index > planAt && step.name !== 'plan');
   });
 }
