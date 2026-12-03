@@ -98,12 +98,25 @@ function detectStackAndCommands(rootPath: string, files: string[]): { stack: str
   if (has('package.json')) stack.add('Node.js');
   if (has('Dockerfile') || has('docker-compose.yml') || has('docker-compose.yaml')) stack.add('Docker');
   if (has('turbo.json')) stack.add('Turborepo');
-  if (has('pyproject.toml') || has('requirements.txt')) stack.add('Python');
+  if (has('pyproject.toml') || has('requirements.txt') || files.some((f) => f.endsWith('.py'))) stack.add('Python');
   if (has('Cargo.toml')) stack.add('Rust');
   if (has('go.mod')) stack.add('Go');
 
-  const pkgPath = path.join(rootPath, 'package.json');
-  if (fs.existsSync(pkgPath)) {
+  const findFirstSubFile = (name: string): string | null => {
+    const direct = path.join(rootPath, name);
+    if (fs.existsSync(direct)) return direct;
+    try {
+      for (const entry of fs.readdirSync(rootPath, { withFileTypes: true })) {
+        if (!entry.isDirectory() || SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+        const nested = path.join(rootPath, entry.name, name);
+        if (fs.existsSync(nested)) return nested;
+      }
+    } catch { /* ignore unreadable dirs */ }
+    return null;
+  };
+
+  const pkgPath = findFirstSubFile('package.json');
+  if (pkgPath) {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
         scripts?: Record<string, string>;
@@ -127,8 +140,8 @@ function detectStackAndCommands(rootPath: string, files: string[]): { stack: str
   }
 
   for (const docName of ['AGENTS.md', 'CLAUDE.md', 'ARCHITECTURE.md', 'README.md']) {
-    const p = path.join(rootPath, docName);
-    if (fs.existsSync(p)) {
+    const p = findFirstSubFile(docName);
+    if (p) {
       const text = fs.readFileSync(p, 'utf8').slice(0, 1200).replace(/\s+/g, ' ').trim();
       if (text) docs.push(`${docName}: ${text.slice(0, 320)}`);
     }
@@ -151,7 +164,7 @@ function walkRepoFiles(rootPath: string): string[] {
       } else if (entry.isFile()) {
         const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
         const ext = path.extname(entry.name).toLowerCase();
-        if (TEXT_EXT.has(ext) || entry.name === 'Dockerfile' || entry.name === 'Makefile') {
+        if (TEXT_EXT.has(ext) || entry.name === 'Dockerfile' || entry.name === 'Makefile' || entry.name === 'requirements.txt') {
           out.push(rel);
         }
       }
@@ -438,6 +451,14 @@ export function repoSearchTool(): Tool {
     approval: () => null,
     async execute(args, ctx) {
       const repoLabel = args.repo ? (resolveRepoArg(ctx.store, String(args.repo))?.label ?? String(args.repo).trim().toLowerCase()) : undefined;
+      const registered = ctx.store.db.prepare('SELECT label, path, remote FROM shared_repos ORDER BY label').all() as { label: string; path: string; remote: string | null }[];
+      const candidates = repoLabel ? registered.filter((r) => r.label === repoLabel) : registered;
+      for (const candidate of candidates) {
+        const brain = getRepoBrain(ctx.store, candidate.label).index;
+        if ((!brain || brain.fileCount === 0) && fs.existsSync(candidate.path)) {
+          await indexSharedRepo(ctx.store, candidate).catch(() => undefined);
+        }
+      }
       const hits = searchRepoIndex(ctx.store, String(args.query || ''), { label: repoLabel, limit: args.limit ? Number(args.limit) : 10 });
       if (!hits.length) return `No indexed symbol/file matches for "${args.query}". Run repo_memory({ action: "index", repo: "..." }) if the repo was not indexed yet.`;
       return hits.map((h) => `- [${h.repoLabel}] ${h.relPath}${h.symbols.length ? ` — symbols: ${h.symbols.slice(0, 8).join(', ')}` : ''}${h.preview ? `\n  ${h.preview.slice(0, 160)}` : ''}`).join('\n');

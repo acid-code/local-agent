@@ -10,7 +10,7 @@ import type { Tool } from './tools.js';
 export const CORE_TOOLS = [
   'read_file', 'write_file', 'create_file', 'list_dir', 'grep', 'glob', 'shell', 'git', 'web_search', 'browse', 'web_fetch',
   'request_secret', 'read_output', 'kb_search', 'load_skill', 'tasks', 'enter_plan_mode', 'think', 'set_focus', 'time_now', 'memory_file',
-  'repo_search', 'repo_memory', 'spawn_agent', 'helpers', 'share_file', 'find_tools', 'create_tool',
+  'manage_routine', 'repo_search', 'repo_memory', 'spawn_agent', 'helpers', 'share_file', 'find_tools', 'create_tool',
 ];
 
 /** Lean coding-first core toolset for Pi/Cline-style compact coding mode (discoverable tools stay reachable via find_tools). */
@@ -42,6 +42,7 @@ const SYNONYMS: Record<string, string[]> = {
   index: ['reindex', 're-index', 'repo_memory', 'repo_search', 'brain', 'symbols', 'codebase', 'architecture'],
   deploy: ['vercel', 'deployment', 'hosting', 'domain'],
   remind: ['reminder', 'timer', 'alarm', 'תזכורת'],
+  routine: ['checkin', 'check-in', 'in_minutes', 'every_minutes', 'watch', 'poll', 'remind', 'reminder', 'timer', 'schedule', 'alert', 'ping', 'תזכורת', 'בדיקה'],
   trigger: ['when', 'watch', 'webhook'],
   browse: ['browser', 'surf', 'surfing', 'website', 'site', 'page', 'click', 'login', 'shop', 'shopping', 'store', 'price', 'prices', 'aliexpress', 'amazon', 'ebay', 'open', 'visit', 'screenshot', 'לגלוש', 'גלישה', 'דפדפן', 'אתר', 'חנות'],
   task: ['todo', 'clickup', 'ticket', 'משימה'],

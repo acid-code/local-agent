@@ -7,7 +7,7 @@ import { buildApp } from '../src/app.js';
 import { runFastCritic } from '../src/critic.js';
 import type { StepRow } from '../src/db.js';
 import type { ModelProvider } from '../src/providers.js';
-import { HONESTY_RULE, hasUnverifiedExternalClaim, needsFreshWebCheck, recoveryHint } from '../src/recovery.js';
+import { HONESTY_RULE, falseInability, hasUnverifiedExternalClaim, needsFreshWebCheck, recoveryHint } from '../src/recovery.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -131,6 +131,11 @@ describe('proactive fact-checking & freshness', () => {
       'Configured webhook https://hooks.internal-partner.io/v1 per repo config.',
       [mkStep({ kind: 'tool', name: 'read_file', status: 'completed', output: 'url = "https://hooks.internal-partner.io/v1"' })],
     )).toBeNull();
+
+    // Local/LAN/template URLs never trigger an external-URL web_search bounce.
+    expect(hasUnverifiedExternalClaim('Open http://<your-server-ip>:8000/docs or http://192.168.1.50:8000/api', [])).toBeNull();
+    expect(hasUnverifiedExternalClaim('Visit http://10.0.0.5:3000/status', [])).toBeNull();
+    expect(falseInability("I can't automatically ping you in 10 minutes since each conversation turn is separate.", ['manage_routine'])?.tool).toBe('manage_routine');
   });
 
   it('adds official docs lookup hints to API and SDK breaking-change errors in recoveryHint', () => {

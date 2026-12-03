@@ -18,7 +18,7 @@ import type { Vault } from './vault.js';
 const execFileAsync = promisify(execFile);
 
 /** Small models often leave out "action". Infer create when they pass what a new row needs, list when they pass nothing. */
-const act = (args: Record<string, unknown>) => String(args.action || (args.id ? '' : (args.name || args.cron || args.prompt || args.kind || args.path) ? 'create' : 'list'));
+const act = (args: Record<string, unknown>) => String(args.action || (args.id ? '' : (args.name || args.cron || args.in_minutes || args.every_minutes || args.prompt || args.kind || args.path) ? 'create' : 'list'));
 
 /**
  * Agent self-management (timers and triggers it owns) and background helper agents.
@@ -28,7 +28,7 @@ const act = (args: Record<string, unknown>) => String(args.action || (args.id ? 
 
 export const HELPER_LIMITS = { perChat: 3, total: 4, defaultSteps: 8, maxSteps: 24, defaultMinutes: 10, minMinutes: 1, maxMinutes: 30, maxTimersPerPersona: 20 };
 /** A helper never gets these: no helpers of helpers, no scheduling or creating new projects from the background. */
-export const HELPER_DENIED = ['spawn_agent', 'helpers', 'manage_timer', 'manage_trigger', 'create_project', 'create_tool'];
+export const HELPER_DENIED = ['spawn_agent', 'helpers', 'manage_timer', 'manage_routine', 'manage_trigger', 'create_project', 'create_tool'];
 export const HELPER_WORKTREE_ROOT = '/tmp/la-worktrees';
 
 export type HelperRole = 'research' | 'verify' | 'coder' | 'general';
@@ -540,6 +540,153 @@ export class Autonomy {
             return `Deleted timer “${row.name}”.`;
           }
           throw new Error(`Unknown action "${action}". Pass action: list, create, pause, resume or delete.`);
+        },
+      },
+      {
+        name: 'manage_routine',
+        description: 'Create and manage one-shot delayed check-ins (in_minutes) or recurring routines (every_minutes or cron) that report back into this chat. Supports optional zero-LLM pre-checks (probe_url or probe_cmd) with notify="on_change" so idle polls skip the model. action: list | create | pause | resume | delete | run_now.',
+        parameters: obj({
+          action: { type: 'string', enum: ['list', 'create', 'pause', 'resume', 'delete', 'run_now'] },
+          id: { type: 'string' },
+          name: { type: 'string' },
+          prompt: { type: 'string' },
+          in_minutes: { type: 'number', description: 'One-shot delayed check-in in N minutes (1-10080). Reports in this chat and auto-disables.' },
+          every_minutes: { type: 'number', description: 'Recurring check interval in minutes (1-1440).' },
+          cron: { type: 'string', description: '5-field cron expression, e.g. "*/10 * * * *".' },
+          max_runs: { type: 'integer', description: 'Optional max runs before auto-disabling (1-1000).' },
+          expires_in_hours: { type: 'number', description: 'Optional expiry window in hours (0.1-720).' },
+          notify: { type: 'string', enum: ['always', 'on_change', 'quiet_ok'] },
+          probe_url: { type: 'string', description: 'Optional http/https URL to check before waking the model.' },
+          probe_cmd: { type: 'string', description: 'Optional owner-only workbench command to check before waking the model.' },
+          target: { type: 'string', enum: ['this_chat', 'watchdog'] },
+        }, ['action']),
+        mutates: (args) => act(args) !== 'list',
+        approval: (args, ctx) => {
+          if (act(args) === 'delete') {
+            const row = ctx?.store.getSchedule(String(args.id || ''));
+            return `Delete routine “${row?.name || args.id}”`;
+          }
+          return null;
+        },
+        async execute(args, ctx) {
+          const action = act(args);
+          const nextForRow = (row: ReturnType<typeof ownTimer>) => {
+            if (row.kind === 'once') return new Date(Date.now() + 60_000).toISOString();
+            if (row.kind === 'interval' && row.intervalMinutes && row.intervalMinutes > 0) {
+              return new Date(Date.now() + row.intervalMinutes * 60_000).toISOString();
+            }
+            return nextCron(row.cron, new Date()).toISOString();
+          };
+          if (action === 'list') {
+            const rows = ctx.store.listSchedules().filter((row) => row.agentId === ctx.agent.id);
+            if (!rows.length) return 'No routines or timers yet.';
+            return rows.map((row) => {
+              const spec = row.kind === 'once' ? 'once' : row.kind === 'interval' ? `every ${row.intervalMinutes ?? '?'}m` : row.cron;
+              const cap = row.maxRuns != null ? ` runs=${row.runCount ?? 0}/${row.maxRuns}` : ` runs=${row.runCount ?? 0}`;
+              return `${row.id}\t${row.enabled ? 'on' : 'paused'}\t${row.kind || 'cron'}\t${spec}\t${row.notifyMode || 'always'}${cap}\t${row.name}\tnext ${row.nextRunAt || '—'}${row.lastStatus ? `\t(${row.lastStatus})` : ''}`;
+            }).join('\n');
+          }
+          if (action === 'create') {
+            const prompt = String(args.prompt || '').trim();
+            if (!prompt) throw new Error('A routine needs a prompt explaining what to check or do.');
+            if (ctx.store.listSchedules().filter((row) => row.agentId === ctx.agent.id).length >= HELPER_LIMITS.maxTimersPerPersona) {
+              throw new Error(`You already have ${HELPER_LIMITS.maxTimersPerPersona} routines/timers. Delete one first.`);
+            }
+            const hasIn = args.in_minutes !== undefined && args.in_minutes !== null && args.in_minutes !== '';
+            const hasEvery = args.every_minutes !== undefined && args.every_minutes !== null && args.every_minutes !== '';
+            const rawCron = String(args.cron || '').trim();
+            const modeCount = Number(hasIn) + Number(hasEvery) + Number(Boolean(rawCron));
+            if (modeCount !== 1) {
+              throw new Error('Pass exactly one timing option: in_minutes (one-shot), every_minutes (recurring interval), or cron (5-field expression).');
+            }
+            let kind: 'once' | 'interval' | 'cron' = 'cron';
+            let cronExpr = rawCron;
+            let intervalMinutes: number | null = null;
+            let maxRuns: number | null = args.max_runs !== undefined && args.max_runs !== null ? Math.min(1000, Math.max(1, Math.round(Number(args.max_runs)))) : null;
+            if (args.max_runs !== undefined && args.max_runs !== null && (!Number.isFinite(Number(args.max_runs)) || Number(args.max_runs) < 1)) {
+              throw new Error('max_runs must be a positive integer.');
+            }
+            let nextRunAt: string;
+            if (hasIn) {
+              const mins = Number(args.in_minutes);
+              if (!Number.isFinite(mins) || mins < 1 || mins > 10080) throw new Error('in_minutes must be between 1 and 10080 (7 days).');
+              const rounded = Math.round(mins);
+              kind = 'once';
+              cronExpr = `@once:${rounded}m`;
+              maxRuns = 1;
+              nextRunAt = new Date(Date.now() + rounded * 60_000).toISOString();
+            } else if (hasEvery) {
+              const mins = Number(args.every_minutes);
+              if (!Number.isFinite(mins) || mins < 1 || mins > 1440) throw new Error('every_minutes must be between 1 and 1440 (24 hours).');
+              intervalMinutes = Math.round(mins);
+              kind = 'interval';
+              cronExpr = `@every:${intervalMinutes}m`;
+              nextRunAt = new Date(Date.now() + intervalMinutes * 60_000).toISOString();
+            } else {
+              try { nextRunAt = nextCron(rawCron, new Date()).toISOString(); }
+              catch { throw new Error(`"${rawCron}" is not a 5-field cron like "*/10 * * * *".`); }
+            }
+            let expiresAt: string | null = null;
+            if (args.expires_in_hours !== undefined && args.expires_in_hours !== null && args.expires_in_hours !== '') {
+              const hrs = Number(args.expires_in_hours);
+              if (!Number.isFinite(hrs) || hrs < 0.1 || hrs > 720) throw new Error('expires_in_hours must be between 0.1 and 720.');
+              expiresAt = new Date(Date.now() + hrs * 3600_000).toISOString();
+            }
+            const probeUrl = args.probe_url ? String(args.probe_url).trim() : null;
+            if (probeUrl && !/^https?:\/\//i.test(probeUrl)) throw new Error('probe_url must start with http:// or https://.');
+            const probeCmd = args.probe_cmd ? String(args.probe_cmd).trim() : null;
+            if (probeCmd && (ctx.agent.ownerId || OWNER_ID) !== OWNER_ID) {
+              throw new Error('probe_cmd is owner-only.');
+            }
+            const rawNotify = args.notify ? String(args.notify) : '';
+            const notifyMode: 'always' | 'on_change' | 'quiet_ok' =
+              rawNotify === 'always' || rawNotify === 'on_change' || rawNotify === 'quiet_ok'
+                ? rawNotify
+                : (probeUrl || probeCmd) ? 'on_change' : kind === 'once' ? 'always' : 'quiet_ok';
+            const target = args.target === 'watchdog' ? 'watchdog' : 'this_chat';
+            const rawName = String(args.name || '').trim() || (kind === 'once' ? 'Check-in' : 'Routine');
+            const name = target === 'watchdog' && !/^\[(?:watchdog|heartbeat)\]/i.test(rawName) ? `[watchdog] ${rawName}` : rawName;
+            const sessionId = target !== 'watchdog' && ctx.sessionId ? ctx.sessionId : null;
+            const row = ctx.store.createSchedule({
+              agentId: ctx.agent.id,
+              name: name.slice(0, 80),
+              cron: cronExpr,
+              prompt: prompt.slice(0, 4000),
+              nextRunAt,
+              kind,
+              intervalMinutes,
+              maxRuns,
+              expiresAt,
+              notifyMode,
+              probeUrl,
+              probeCmd,
+              sessionId,
+              originSessionId: ctx.sessionId ?? null,
+            });
+            ctx.store.db.prepare(`UPDATE schedules SET origin_session_id = ?, created_by = 'agent' WHERE id = ?`).run(ctx.sessionId ?? null, row.id);
+            self.bus.publish({ type: 'context', sessionId: ctx.sessionId, what: 'timers' });
+            const where = target === 'watchdog' ? 'quiet watchdog session' : 'this chat';
+            const probeNote = probeUrl || probeCmd ? ` Pre-check enabled (${notifyMode}).` : '';
+            return `Created routine ${row.id} “${row.name}” (${kind === 'once' ? 'one-shot' : cronExpr}, notify=${notifyMode}, target=${where}). Next check at ${nextRunAt}.${probeNote}`;
+          }
+          const row = ownTimer(ctx, String(args.id || ''));
+          if (action === 'pause' || action === 'resume') {
+            ctx.store.updateSchedule(row.id, { enabled: action === 'resume', ...(action === 'resume' ? { nextRunAt: nextForRow(row) } : {}) });
+            self.bus.publish({ type: 'context', sessionId: ctx.sessionId, what: 'timers' });
+            return `${action === 'pause' ? 'Paused' : 'Resumed'} routine “${row.name}”.`;
+          }
+          if (action === 'run_now') {
+            const soon = new Date().toISOString();
+            ctx.store.updateSchedule(row.id, { enabled: true, nextRunAt: soon });
+            self.bus.publish({ type: 'context', sessionId: ctx.sessionId, what: 'timers' });
+            return `Queued routine “${row.name}” (${row.id}) to run on the next scheduler tick.`;
+          }
+          if (action === 'delete') {
+            ctx.store.db.prepare('DELETE FROM schedules WHERE id = ?').run(row.id);
+            self.bus.publish({ type: 'context', sessionId: ctx.sessionId, what: 'timers' });
+            return `Deleted routine “${row.name}”.`;
+          }
+          throw new Error(`Unknown action "${action}". Pass action: list, create, pause, resume, run_now or delete.`);
         },
       },
       {

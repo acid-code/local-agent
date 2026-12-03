@@ -14,7 +14,7 @@ import websocket from '@fastify/websocket';
 import fs from 'node:fs';
 import { VERSION } from '@local-agent/shared';
 import { authenticate } from './auth.js';
-import { MEMBER_ROUTES, type Account } from './accounts.js';
+import { MEMBER_ROUTES, OWNER_ID, type Account } from './accounts.js';
 import { Bus } from './bus.js';
 import { seedCatalog } from './catalog.js';
 import { loadConfig } from './config.js';
@@ -107,7 +107,19 @@ export async function buildApp(options: {
   const triggers = new TriggerRuntime(store, engine, vault, bus);
   const mcp = new McpRuntime(store, docker, { secretsFor: (id) => vault.mcpEnv(id), cacheDir: path.join(config.dataDir, 'mcp-cache') });
   engine.mcpTools = () => mcp.agentTools();
-  const scheduler = new Scheduler(store, engine);
+  const scheduler = new Scheduler(store, engine, {
+    fetchImpl: options.fetchImpl ?? fetch,
+    runProbeCmd: async (cmd, agentId) => {
+      if (!workbench) throw new Error('Workbench unavailable for probe_cmd');
+      const agent = store.getAgent(agentId);
+      if (!agent || (agent.ownerId || OWNER_ID) !== OWNER_ID) throw new Error('probe_cmd is owner-only');
+      const baseWs = path.join(config.dataDir, 'workspaces');
+      const cwd = agent.workspacePath && workbench.containerPath(agent.workspacePath) ? agent.workspacePath : baseWs;
+      const res = await workbench.run(cmd, cwd, 10_000, { env: vault.envFor(agentId, agent.name) });
+      if (!res) throw new Error('Workbench unavailable for probe_cmd');
+      return `exit ${res.code}\n${res.output}`.trim();
+    },
+  });
   const heartbeat = new HeartbeatLoop({ store, engine, bus, dataDir: config.dataDir, fetchImpl: options.fetchImpl ?? fetch, providerOverride: options.providerOverride });
   engine.recover();
   const notifier = new Notifier(store, bus, engine, config.dataDir, options.fetchImpl ?? fetch);

@@ -6,6 +6,7 @@ import type { Store } from './db.js';
 import { accountOf } from './accounts.js';
 import { gitStatus, listGitRoots } from './gitops.js';
 import { listSharedRepos, registerSharedRepo } from './repos.js';
+import { indexSharedRepo } from './repo-brain.js';
 import { createWorkshop, listWorkshops } from './workshops.js';
 
 /** A workspace is a folder or a git repo (local or cloned). A set is a named group of them (stored as a workshop). */
@@ -60,7 +61,11 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: { store: Sto
     const label = (body.label?.trim() || labelFor(body.path)).toLowerCase();
     const existing = listSharedRepos(store).find((repo) => repo.label === label && repo.path !== fs.realpathSync(body.path));
     if (existing) fail(409, `${label} is already used for ${existing.path}. Pick another label.`);
-    try { return { workspace: registerSharedRepo(store, { label, path: body.path }) }; }
+    try {
+      const workspace = registerSharedRepo(store, { label, path: body.path });
+      void indexSharedRepo(store, workspace).catch(() => undefined);
+      return { workspace };
+    }
     catch (error) { fail(400, error instanceof Error ? error.message : 'Could not add that folder.'); }
   });
 

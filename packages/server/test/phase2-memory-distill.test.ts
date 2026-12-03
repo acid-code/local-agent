@@ -218,6 +218,14 @@ describe('Phase 2: USER / TASTE / LESSONS Brain files, Taste-aware Critic, and P
     expect(det.lessons.some((l) => l.includes('gradlew assembleRelease'))).toBe(true);
     expect(det.toolOpportunity).toContain('create_tool');
 
+    // Ephemeral inline python/curl diagnostics should not pollute memory lessons.
+    const noisySteps: Partial<StepRow>[] = [
+      { kind: 'tool', name: 'shell', status: 'completed', input: { command: 'cd /workspaces/bot && python3 << \'EOF\'\nprint(1)\nEOF' }, output: 'exit 1\nAttributeError: bad' },
+      { kind: 'tool', name: 'shell', status: 'completed', input: { command: 'curl -s http://localhost:8000/api/stats' }, output: 'exit 7\nFailed to connect' },
+      { kind: 'tool', name: 'shell', status: 'completed', input: { command: 'echo ok' }, output: 'exit 0\nok' },
+    ];
+    expect(extractDeterministicLessons(noisySteps as StepRow[]).lessons).toEqual([]);
+
     // 4. Full distillCompletedRun with mock fast model persists lessons + shared taste, and fails open on bad JSON
     const dir = tmp();
     const built = await buildApp({ dataDir: dir, startScheduler: false, serveWeb: false });

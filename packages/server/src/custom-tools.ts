@@ -34,7 +34,7 @@ export const RESERVED_TOOL_NAMES = new Set([
   'request_secret', 'read_output', 'run_skill_script', 'run_tool_script', 'kb_search', 'load_skill',
   'set_focus', 'repo_sync', 'repo_memory', 'repo_search', 'find_context', 'share_file',
   'generate_image', 'fetch_image', 'make_slides', 'read_slides', 'slide_draft',
-  'tasks', 'plan', 'enter_plan_mode', 'exit_plan_mode', 'manage_timer', 'manage_trigger',
+  'tasks', 'plan', 'enter_plan_mode', 'exit_plan_mode', 'manage_timer', 'manage_routine', 'manage_trigger',
   'spawn_agent', 'helpers', 'consult_agent', 'memory_file', 'search_chats', 'propose_skill',
   'create_project', 'vercel', 'turbo_inspect', 'read_image_text', 'understand_image',
   'docker_ps', 'docker_inspect', 'docker_run', 'docker_rm', 'request_folder', 'handoff_cli',

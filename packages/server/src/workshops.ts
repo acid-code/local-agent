@@ -3,6 +3,7 @@ import { safeInside } from './pathsafe.js';
 import path from 'node:path';
 import type { Store } from './db.js';
 import { registerSharedRepo } from './repos.js';
+import { indexSharedRepo } from './repo-brain.js';
 import { nid, now } from './util.js';
 
 export interface ProjectRoot {
@@ -53,7 +54,8 @@ export function createWorkshop(store: Store, input: { name: string; projects: { 
   const insert = store.db.prepare('INSERT INTO workshop_projects (id, workshop_id, label, path, created_at) VALUES (?, ?, ?, ?, ?)');
   for (const project of projects) {
     insert.run(nid('prj'), id, project.label, project.path, ts);
-    registerSharedRepo(store, { label: project.label, path: project.path });
+    const repo = registerSharedRepo(store, { label: project.label, path: project.path });
+    void indexSharedRepo(store, repo).catch(() => undefined);
   }
   return getWorkshop(store, id)!;
 }

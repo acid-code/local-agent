@@ -75,6 +75,17 @@ export interface McpServer {
 export interface Schedule {
   id: string; agentId: string; sessionId: string | null; name: string; cron: string; prompt: string;
   enabled: boolean; lastRunAt: string | null; nextRunAt: string | null; lastStatus: string | null; createdAt: string;
+  kind?: 'cron' | 'once' | 'interval';
+  intervalMinutes?: number | null;
+  maxRuns?: number | null;
+  runCount?: number;
+  expiresAt?: string | null;
+  notifyMode?: 'always' | 'on_change' | 'quiet_ok';
+  probeUrl?: string | null;
+  probeCmd?: string | null;
+  lastProbeHash?: string | null;
+  lastProbeOutput?: string | null;
+  originSessionId?: string | null;
 }
 export interface SummaryRow {
   id: string; sessionId: string; level: 1 | 2; version: number; content: string; covers: string[];
@@ -269,6 +280,16 @@ export class Store {
     addCol('messages', 'thinking', 'thinking TEXT');
     addCol('schedules', 'origin_session_id', 'origin_session_id TEXT');
     addCol('schedules', 'created_by', `created_by TEXT NOT NULL DEFAULT 'user'`);
+    addCol('schedules', 'kind', `kind TEXT NOT NULL DEFAULT 'cron'`);
+    addCol('schedules', 'interval_minutes', 'interval_minutes INTEGER');
+    addCol('schedules', 'max_runs', 'max_runs INTEGER');
+    addCol('schedules', 'run_count', `run_count INTEGER NOT NULL DEFAULT 0`);
+    addCol('schedules', 'expires_at', 'expires_at TEXT');
+    addCol('schedules', 'notify_mode', `notify_mode TEXT NOT NULL DEFAULT 'always'`);
+    addCol('schedules', 'probe_url', 'probe_url TEXT');
+    addCol('schedules', 'probe_cmd', 'probe_cmd TEXT');
+    addCol('schedules', 'last_probe_hash', 'last_probe_hash TEXT');
+    addCol('schedules', 'last_probe_output', 'last_probe_output TEXT');
     addCol('triggers', 'origin_session_id', 'origin_session_id TEXT');
     addCol('triggers', 'created_by', `created_by TEXT NOT NULL DEFAULT 'user'`);
     addCol('chat_sessions', 'helper_of', 'helper_of TEXT');
@@ -941,20 +962,76 @@ export class Store {
     return row ? parseJson<T>(String(row.payload), null as T) : null;
   }
 
-  createSchedule(input: { agentId: string; name: string; cron: string; prompt: string; nextRunAt: string }): Schedule {
+  createSchedule(input: {
+    agentId: string;
+    name: string;
+    cron: string;
+    prompt: string;
+    nextRunAt: string | null;
+    kind?: 'cron' | 'once' | 'interval';
+    intervalMinutes?: number | null;
+    maxRuns?: number | null;
+    expiresAt?: string | null;
+    notifyMode?: 'always' | 'on_change' | 'quiet_ok';
+    probeUrl?: string | null;
+    probeCmd?: string | null;
+    sessionId?: string | null;
+    originSessionId?: string | null;
+  }): Schedule {
     const id = nid('sch');
-    this.db.prepare('INSERT INTO schedules (id, agent_id, name, cron, prompt, enabled, next_run_at, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)').run(
-      id, input.agentId, input.name, input.cron, input.prompt, input.nextRunAt, now(),
+    this.db.prepare(
+      'INSERT INTO schedules (id, agent_id, session_id, name, cron, prompt, enabled, next_run_at, created_at, kind, interval_minutes, max_runs, run_count, expires_at, notify_mode, probe_url, probe_cmd, origin_session_id) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)',
+    ).run(
+      id,
+      input.agentId,
+      input.sessionId ?? null,
+      input.name,
+      input.cron,
+      input.prompt,
+      input.nextRunAt,
+      now(),
+      input.kind ?? 'cron',
+      input.intervalMinutes ?? null,
+      input.maxRuns ?? null,
+      input.expiresAt ?? null,
+      input.notifyMode ?? 'always',
+      input.probeUrl ?? null,
+      input.probeCmd ?? null,
+      input.originSessionId ?? null,
     );
     return this.getSchedule(id)!;
   }
 
-  updateSchedule(id: string, patch: Partial<Pick<Schedule, 'name' | 'cron' | 'prompt' | 'enabled' | 'sessionId' | 'lastRunAt' | 'nextRunAt' | 'lastStatus'>>) {
+  updateSchedule(
+    id: string,
+    patch: Partial<Pick<Schedule, 'name' | 'cron' | 'prompt' | 'enabled' | 'sessionId' | 'lastRunAt' | 'nextRunAt' | 'lastStatus' | 'kind' | 'intervalMinutes' | 'maxRuns' | 'runCount' | 'expiresAt' | 'notifyMode' | 'probeUrl' | 'probeCmd' | 'lastProbeHash' | 'lastProbeOutput' | 'originSessionId'>>,
+  ) {
     const current = this.getSchedule(id);
     if (!current) return null;
     const next = { ...current, ...patch };
-    this.db.prepare('UPDATE schedules SET name=?, cron=?, prompt=?, enabled=?, session_id=?, last_run_at=?, next_run_at=?, last_status=? WHERE id=?').run(
-      next.name, next.cron, next.prompt, next.enabled ? 1 : 0, next.sessionId, next.lastRunAt, next.nextRunAt, next.lastStatus, id,
+    this.db.prepare(
+      'UPDATE schedules SET name=?, cron=?, prompt=?, enabled=?, session_id=?, last_run_at=?, next_run_at=?, last_status=?, kind=?, interval_minutes=?, max_runs=?, run_count=?, expires_at=?, notify_mode=?, probe_url=?, probe_cmd=?, last_probe_hash=?, last_probe_output=?, origin_session_id=? WHERE id=?',
+    ).run(
+      next.name,
+      next.cron,
+      next.prompt,
+      next.enabled ? 1 : 0,
+      next.sessionId,
+      next.lastRunAt,
+      next.nextRunAt,
+      next.lastStatus,
+      next.kind ?? 'cron',
+      next.intervalMinutes ?? null,
+      next.maxRuns ?? null,
+      next.runCount ?? 0,
+      next.expiresAt ?? null,
+      next.notifyMode ?? 'always',
+      next.probeUrl ?? null,
+      next.probeCmd ?? null,
+      next.lastProbeHash ?? null,
+      next.lastProbeOutput ?? null,
+      next.originSessionId ?? null,
+      id,
     );
     return this.getSchedule(id);
   }
@@ -1213,9 +1290,22 @@ function mapMcp(row: Raw): McpServer {
 }
 
 function mapSchedule(row: Raw): Schedule {
+  const kindRaw = String(row.kind || 'cron');
+  const notifyRaw = String(row.notify_mode || 'always');
   return {
     id: String(row.id), agentId: String(row.agent_id), sessionId: row.session_id ? String(row.session_id) : null, name: String(row.name),
     cron: String(row.cron), prompt: String(row.prompt), enabled: Boolean(row.enabled), lastRunAt: row.last_run_at ? String(row.last_run_at) : null,
     nextRunAt: row.next_run_at ? String(row.next_run_at) : null, lastStatus: row.last_status ? String(row.last_status) : null, createdAt: String(row.created_at),
+    kind: (kindRaw === 'once' || kindRaw === 'interval' ? kindRaw : 'cron'),
+    intervalMinutes: row.interval_minutes == null ? null : Number(row.interval_minutes),
+    maxRuns: row.max_runs == null ? null : Number(row.max_runs),
+    runCount: Number(row.run_count ?? 0),
+    expiresAt: row.expires_at ? String(row.expires_at) : null,
+    notifyMode: (notifyRaw === 'on_change' || notifyRaw === 'quiet_ok' ? notifyRaw : 'always'),
+    probeUrl: row.probe_url ? String(row.probe_url) : null,
+    probeCmd: row.probe_cmd ? String(row.probe_cmd) : null,
+    lastProbeHash: row.last_probe_hash ? String(row.last_probe_hash) : null,
+    lastProbeOutput: row.last_probe_output ? String(row.last_probe_output) : null,
+    originSessionId: row.origin_session_id ? String(row.origin_session_id) : null,
   };
 }

@@ -21,6 +21,7 @@ type StepLike = Pick<StepRow, 'kind' | 'name' | 'status' | 'input' | 'output' | 
 
 const PREF_CUE_RE = /\b(always|never|don'?t ever|from now on|remember that|too cluttered|i prefer|i hate|stop doing|quality bar|in english|in hebrew|keep it in|only up to|stop at \$|budget is|max \$)\b/i;
 const TRIVIAL_SHELL_RE = /^\s*(ls|grep|rg|which|type|command|test|\[|cat|head|tail|stat|pwd|echo|find)\b/;
+const NOISY_EPHEMERAL_SHELL_RE = /(?:^\s*(?:cd\s+\S+\s*&&\s*)?(?:python3?|node)\s*(?:<<|-c\b)|^\s*curl\b[^\n]*(?:localhost|127\.0\.0\.1))/i;
 const WORKFLOW_FAMILIES: { label: string; re: RegExp }[] = [
   { label: 'gradlew', re: /\b(?:\.\/)?gradlew\b/ },
   { label: 'apksigner', re: /\bapksigner\b/ },
@@ -78,7 +79,7 @@ export function extractDeterministicLessons(steps: StepLike[]): DistillCandidate
     const failed = shellSteps[i]!;
     if (!exitFailed(failed)) continue;
     const cmd = String((failed.input as { command?: unknown } | null)?.command ?? '').replace(/\s+/g, ' ').trim();
-    if (!cmd || TRIVIAL_SHELL_RE.test(cmd)) continue;
+    if (!cmd || TRIVIAL_SHELL_RE.test(cmd) || NOISY_EPHEMERAL_SHELL_RE.test(cmd)) continue;
     const laterSucceeded = shellSteps.slice(i + 1).some((s) => s.status === 'completed' && !exitFailed(s));
     if (!laterSucceeded) continue;
     const outText = String(failed.error || failed.output || '');

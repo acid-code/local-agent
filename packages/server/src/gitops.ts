@@ -3,6 +3,7 @@ import { safeInside } from './pathsafe.js';
 import path from 'node:path';
 import type { Store } from './db.js';
 import { git, listSharedRepos, registerSharedRepo, reposDir, type GitIdentity } from './repos.js';
+import { indexSharedRepo } from './repo-brain.js';
 import { getWorkshop } from './workshops.js';
 import { nid, now } from './util.js';
 
@@ -96,7 +97,8 @@ export async function cloneInto(store: Store, dataDir: string, input: { url: str
   if (fs.existsSync(dest) && fs.readdirSync(dest).length) throw new Error(`${dest} already exists. Pick another label or location.`);
   const out = await git(parent, ['clone', '--', src, label]);
   if (!ok(out) || !fs.existsSync(path.join(dest, '.git'))) throw new Error(`Clone failed.\n${body(out).slice(0, 600)}`);
-  registerSharedRepo(store, { label, path: dest, remote: /^(https:\/\/|ssh:\/\/|git@)/.test(src) ? src : null });
+  const repo = registerSharedRepo(store, { label, path: dest, remote: /^(https:\/\/|ssh:\/\/|git@)/.test(src) ? src : null });
+  void indexSharedRepo(store, repo).catch(() => undefined);
   if (input.workshopId) {
     const shop = getWorkshop(store, input.workshopId);
     if (!shop) throw new Error('Workshop not found.');

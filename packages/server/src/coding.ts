@@ -4,6 +4,7 @@ import path from 'node:path';
 import { isInside } from '@local-agent/shared';
 import { locatePath, projectPath, type PathHit } from './workshops.js';
 import { addProjectNote, explainPull, git, listSharedRepos, pushApproval, registerSharedRepo, tryLockRepo } from './repos.js';
+import { indexSharedRepo } from './repo-brain.js';
 import { getChatWorkspaces, setChatWorkspaces } from './chat-workspaces.js';
 import { listGitRoots, openPullRequest, validBranch } from './gitops.js';
 import { runPreCommitSemgrep } from './semgrep.js';
@@ -421,6 +422,7 @@ export async function scaffoldProject(input: {
   }
   const existing = listSharedRepos(input.store).find((r) => path.resolve(r.path) === target);
   const repo = existing ?? registerSharedRepo(input.store, { label: safeName, path: target, remote: remoteUrl });
+  void indexSharedRepo(input.store, repo).catch(() => undefined);
   if (input.sessionId) {
     const rootEntry = listGitRoots(input.store, input.ownerId).find((r) => path.resolve(r.path) === target);
     const rootId = rootEntry?.id ?? `repo:${repo.label}`;

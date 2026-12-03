@@ -8,7 +8,7 @@ import { falseSuccess } from './monitor.js';
  */
 export const MAX_RECOVERY_ROUNDS = 2;
 
-export const HONESTY_RULE = '\n\nTool errors & self-check: if a tool returns an error, that step did not happen — fix the cause and retry, try another tool, or report plainly what failed. Never claim you cannot do something when you have a tool for it (such as make_slides for .pptx, read_image_text for OCR, generate_image for images, web_search for web lookup, create_tool for building reusable custom tools, or propose_skill/run_skill_script for reusable skills & tools). Before finalizing any non-trivial answer, double-check your own work, verify outputs, and loop to fix any gaps. Never trust training memory for current APIs, versions, prices, URLs, or recent facts — verify with web_search first.';
+export const HONESTY_RULE = '\n\nTool errors & self-check: if a tool returns an error, that step did not happen — fix the cause and retry, try another tool, or report plainly what failed. Never claim you cannot do something when you have a tool for it (such as make_slides for .pptx, read_image_text for OCR, generate_image for images, web_search for web lookup, manage_routine for delayed check-ins or recurring routines, create_tool for building reusable custom tools, or propose_skill/run_skill_script for reusable skills & tools). Before finalizing any non-trivial answer, double-check your own work, verify outputs, and loop to fix any gaps. Never trust training memory for current APIs, versions, prices, URLs, or recent facts — verify with web_search first.';
 
 export const EFFICIENCY_RULE = '\n\nExecution efficiency & hygiene: batch independent tool calls in one turn (multiple read_file/apply_patch calls together, or chain related shell commands with &&) instead of one tool per turn. Never waste a solo turn just updating plan — call plan alongside real work. If you run the same 3+ command workflow more than once (e.g. build+sign+zip), package it once with create_tool so future runs do it in 1 call. Never commit binary build artifacts (*.apk, *.zip, *.gz, *.keystore) to git — keep them in .gitignore.';
 
@@ -18,6 +18,7 @@ const CAPABILITY_CHECKS: { tool: string; label: string; deny: RegExp }[] = [
   { tool: 'understand_image', label: 'understand_image (analyzes scenes, colors/shades/hexes, charts/numbers, and visual details in images)', deny: /(?:can(?:'t|not)|unable to|❌[^.\n]*)\s*(?:see|view|inspect|analyze|describe|understand)\s+(?:the\s+)?(?:images?|photos?|pictures?|screenshots?)/i },
   { tool: 'generate_image', label: 'generate_image (generates images locally)', deny: /(?:can(?:'t|not)|unable to|❌[^.\n]*)\s*(?:directly\s+)?(?:create|generate|make|render)\s+(?:an?\s+)?images?\b/i },
   { tool: 'web_search', label: 'web_search (searches the web via SearXNG)', deny: /(?:can(?:'t|not)|unable to|do not have access to|❌[^.\n]*)\s*(?:browse|search)\s+the\s+(?:web|internet)/i },
+  { tool: 'manage_routine', label: 'manage_routine (schedules one-shot in_minutes check-ins and recurring routines in this chat)', deny: /(?:can(?:'t|not)|unable to|don'?t have (?:a )?(?:built-?in )?(?:sleep|timer|way to (?:ping|check in)))[^\n.]{0,80}(?:automatically\s+(?:ping|check in|notify|remind)|(?:sleep|timer|minutes?|hours?|later))/i },
 ];
 
 /** Catches drafts where the model falsely claims it lacks a built-in tool that is actively attached right now. */
@@ -55,7 +56,8 @@ const WEB_LOOKUP_TOOLS = new Set(['web_search', 'web_fetch', 'browse']);
 const LOCAL_EVIDENCE_TOOLS = new Set(['kb_search', 'read_file', 'grep', 'glob', 'list_dir', 'shell']);
 const FRESHNESS_PROMPT_RE = /\b(latest|newest|current(?:ly)?|today|right now|up[- ]to[- ]date|recent(?:ly)?|this (?:year|month|week)|as of|news|price|pricing|cost|fee|fees|exchange rate|release(?:d)?|changelog|deprecated|still (?:works?|supported|available|active)|fact[- ]?check|verify online|check online|look up)\b|\b202[5-9]\b|(?:עדכני|מחיר(?:ים)?|עמלה|עמלות|חדשות|גרסה אחרונה|בדוק באינטרנט|תבדוק באינטרנט|אונליין|אמת באינטרנט)/i;
 const EXTERNAL_CLAIM_RE = /\b(?:as of 202[4-9]|currently (?:costs?|charges?|supports?|requires?|uses?|is at|trades? at)|the latest version (?:of [^\n.,]{1,40} )?is|deprecated in|rate limit is \d|pricing (?:is|starts at)|fee is \$?\d)/i;
-const LOCAL_OR_EXAMPLE_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|host\.docker\.internal|example\.com|example\.org)(?:[:/]|$)/i;
+const LOCAL_OR_EXAMPLE_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|host\.docker\.internal|example\.com|example\.org|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|[^/:?#\s]+\.(?:local|internal))(?:[:/]|$)/i;
+const PLACEHOLDER_URL_RE = /[<>]|\{[^}]+\}|\/\/your[-_a-z0-9]*(?:server|host|ip|domain)/i;
 
 function stepText(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -73,7 +75,7 @@ export function hasUnverifiedExternalClaim(
   const urls = reply.match(/https?:\/\/[^\s)>\]"'`]+/gi) ?? [];
   for (const rawUrl of urls) {
     const cleanUrl = rawUrl.replace(/[.,;:!?]+$/, '');
-    if (LOCAL_OR_EXAMPLE_URL_RE.test(cleanUrl)) continue;
+    if (LOCAL_OR_EXAMPLE_URL_RE.test(cleanUrl) || PLACEHOLDER_URL_RE.test(cleanUrl)) continue;
     if (!evidenceText.includes(cleanUrl)) {
       return 'draft cites external URL(s) without checking online';
     }

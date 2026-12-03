@@ -95,6 +95,16 @@ app.post('/api/widgets', async () => ({ ok: true }));
     expect(apiPut.statusCode).toBe(200);
     expect(apiPut.json().knowledge.pitfalls).toBe('Keep migrations additive only.');
 
+    // Auto-indexing on repo_search for a registered repo with 1-level nested Python project
+    const pyRepoDir = mkTmp('la-rb-py-');
+    fs.mkdirSync(path.join(pyRepoDir, 'bot-sub', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(pyRepoDir, 'bot-sub', 'requirements.txt'), 'fastapi\n');
+    fs.writeFileSync(path.join(pyRepoDir, 'bot-sub', 'core', 'signals.py'), 'def scan_for_signals():\n    return []\n');
+    registerSharedRepo(built.store, { label: 'py-bot', path: pyRepoDir });
+    const autoHits = await searchTool.execute({ query: 'scan_for_signals', repo: 'py-bot' }, { agent: assistant, store: built.store } as unknown as ToolContext);
+    expect(autoHits).toContain('bot-sub/core/signals.py');
+    expect(getRepoBrain(built.store, 'py-bot').index?.stack).toContain('Python');
+
     await built.app.close();
   });
 });

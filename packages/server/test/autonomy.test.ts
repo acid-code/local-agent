@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ChatMessage, ToolCall } from '@local-agent/shared';
 import { buildApp } from '../src/app.js';
 import type { ModelProvider } from '../src/providers.js';
+import { Scheduler } from '../src/scheduler.js';
 import type { ToolContext } from '../src/tools.js';
 import { saveFile } from '../src/files.js';
 
@@ -208,6 +209,81 @@ describe('chat files by direction', () => {
     expect(context.files.uploads.map((file: { name: string }) => file.name)).toEqual(['in.txt']);
     expect(context.files.produced.map((file: { name: string }) => file.name)).toEqual(['out.md']);
     expect((await built.app.inject({ method: 'GET', url: `/api/files?sessionId=${session.id}`, cookies: built.member })).statusCode).toBe(404);
+    await built.app.close();
+  });
+});
+
+describe('manage_routine one-shot check-ins and probe skipping', () => {
+  it('supports one-shot in_minutes check-ins, owner-only probe_cmd, and on_change LLM skipping', async () => {
+    const built = await setup();
+    const ada = await built.persona(built.owner, 'Ada');
+    const mia = await built.persona(built.member, 'Mia');
+    const s1 = built.store.createSession({ agentId: ada.id, ownerId: ada.ownerId });
+    const s2 = built.store.createSession({ agentId: mia.id, ownerId: mia.ownerId });
+    const routine = tool(built, 'manage_routine');
+    const adaCtx = ctxFor(built, ada.id, s1.id);
+    const miaCtx = ctxFor(built, mia.id, s2.id);
+
+    // Non-owner members cannot create probe_cmd routines, while owners can.
+    await expect(routine.execute({ action: 'create', name: 'Member cmd', every_minutes: 5, prompt: 'Check', probe_cmd: 'ps aux' }, miaCtx)).rejects.toThrow(/owner-only/i);
+
+    // One-shot in_minutes creates a routine with no approval barrier, targets this chat, and auto-disables after firing.
+    const oneShotArgs = { action: 'create', name: 'Bot check-in', in_minutes: 10, prompt: 'Check bot stats and report back.' };
+    expect(routine.approval(oneShotArgs, adaCtx)).toBeNull();
+    const oneOut = await routine.execute(oneShotArgs, adaCtx);
+    expect(oneOut).toContain('one-shot');
+    expect(oneOut).toContain('target=this chat');
+    const oneRow = built.store.listSchedules().find((row) => row.name === 'Bot check-in')!;
+    expect(oneRow).toMatchObject({ kind: 'once', maxRuns: 1, sessionId: s1.id, originSessionId: s1.id, notifyMode: 'always', enabled: true });
+
+    // Force due now and tick scheduler -> runs once in this chat and auto-disables.
+    built.provider.parent = [{ text: 'Bot check-in: 0 signals so far.' }];
+    built.store.updateSchedule(oneRow.id, { nextRunAt: new Date(Date.now() - 1000).toISOString() });
+    let probeOutput = '{"signals":0}';
+    const scheduler = new Scheduler(built.store, built.engine, {
+      fetchImpl: (async () => new Response(probeOutput, { status: 200 })) as typeof fetch,
+      runProbeCmd: async () => probeOutput,
+    });
+    await scheduler.tick();
+    await waitFor(() => built.store.listMessages(s1.id).some((m) => m.content.includes('Bot check-in: 0 signals')));
+    expect(built.store.getSchedule(oneRow.id)?.enabled).toBe(false);
+    expect(built.store.getSchedule(oneRow.id)?.runCount).toBe(1);
+    expect(built.store.getSchedule(oneRow.id)?.nextRunAt).toBeNull();
+
+    // Interval routine with probe_url + notify='on_change' wakes LLM on first output, skips LLM on identical probe, wakes again on change.
+    await routine.execute({
+      action: 'create',
+      name: 'Signal watcher',
+      every_minutes: 5,
+      prompt: 'Report any new signal.',
+      probe_url: 'http://localhost:8000/api/stats',
+      notify: 'on_change',
+    }, adaCtx);
+    const watchRow = built.store.listSchedules().find((row) => row.name === 'Signal watcher')!;
+    expect(watchRow).toMatchObject({ kind: 'interval', intervalMinutes: 5, notifyMode: 'on_change', sessionId: s1.id });
+
+    built.provider.parent = [{ text: 'Initial probe snapshot: 0 signals.' }, { text: 'New signal detected!' }];
+    built.store.updateSchedule(watchRow.id, { nextRunAt: new Date(Date.now() - 1000).toISOString() });
+    const msgCountBefore1 = built.store.listMessages(s1.id).length;
+    await scheduler.tick();
+    await waitFor(() => built.store.listMessages(s1.id).length >= msgCountBefore1 + 2);
+    expect(built.store.getSchedule(watchRow.id)?.runCount).toBe(1);
+
+    // Tick 2 with identical probeOutput -> should NOT call provider or add chat messages.
+    const msgCountBefore2 = built.store.listMessages(s1.id).length;
+    built.store.updateSchedule(watchRow.id, { nextRunAt: new Date(Date.now() - 1000).toISOString() });
+    await scheduler.tick();
+    expect(built.store.getSchedule(watchRow.id)?.runCount).toBe(2);
+    expect(built.store.getSchedule(watchRow.id)?.lastStatus).toContain('skipped LLM');
+    expect(built.store.listMessages(s1.id).length).toBe(msgCountBefore2);
+
+    // Tick 3 with changed probeOutput -> wakes LLM and posts update.
+    probeOutput = '{"signals":2}';
+    built.store.updateSchedule(watchRow.id, { nextRunAt: new Date(Date.now() - 1000).toISOString() });
+    await scheduler.tick();
+    await waitFor(() => built.store.listMessages(s1.id).some((m) => m.content.includes('New signal detected!')));
+    expect(built.store.getSchedule(watchRow.id)?.runCount).toBe(3);
+
     await built.app.close();
   });
 });

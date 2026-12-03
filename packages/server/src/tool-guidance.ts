@@ -37,7 +37,7 @@ const BASIC_PRIMITIVES = new Set([
 const FULL_MODE_BASELINE = new Set([
   ...BASIC_PRIMITIVES,
   'web_search', 'web_fetch', 'remember', 'recall', 'kb_search', 'load_skill',
-  'memory_file', 'search_chats', 'manage_timer', 'manage_trigger', 'request_secret',
+  'memory_file', 'search_chats', 'manage_timer', 'manage_routine', 'manage_trigger', 'request_secret',
   'run_skill_script', 'run_tool_script', 'find_context', 'share_file', 'slide_draft',
   'repo_sync', 'sqlite_query', 'vpn', 'helpers', 'spawn_agent', 'consult_agent',
   'send_message', 'handoff', 'request_folder', 'handoff_cli', 'docker_ps',

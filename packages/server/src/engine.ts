@@ -1240,6 +1240,7 @@ export class Engine {
           cursor: {
             ...current.cursor,
             noTools: true,
+            noThink: true,
             finalSynthesis: true,
             recovery: {
               rounds: current.cursor.recovery?.rounds ?? 0,
@@ -1251,13 +1252,16 @@ export class Engine {
         this.store.updateRun(run.id, { cursor: { ...current.cursor, phase: 'summarize' } });
         return;
       }
-    } else if (current.cursor.turn === maxSteps - 1 && !current.cursor.recovery?.note) {
+    } else if ((current.cursor.turn === maxSteps - 1 || (maxSteps >= 10 && current.cursor.turn === maxSteps - 2)) && !current.cursor.recovery?.note) {
+      const remaining = maxSteps - current.cursor.turn;
       current = this.store.updateRun(run.id, {
         cursor: {
           ...current.cursor,
           recovery: {
             rounds: current.cursor.recovery?.rounds ?? 0,
-            note: 'Note: this is your last tool step before the final answer — wrap up and synthesize what you have.',
+            note: remaining === 1
+              ? 'Note: this is your last tool step before the final answer — wrap up and synthesize what you have.'
+              : `Note: only ${remaining} steps remain before the step limit — finish only essential checks and prepare a crisp final summary.`,
           },
         },
       })!;
@@ -3585,7 +3589,7 @@ export class Engine {
     }
     if (this.ocrReader) names.add('read_image_text');
     if (this.imageAnalyzer) names.add('understand_image');
-    for (const name of ['tasks', 'enter_plan_mode', 'exit_plan_mode', 'manage_timer', 'manage_trigger', 'spawn_agent', 'helpers', 'memory_file', 'search_chats', 'propose_skill', 'run_tool_script', 'time_now', 'think', 'set_focus']) names.add(name);
+    for (const name of ['tasks', 'enter_plan_mode', 'exit_plan_mode', 'manage_timer', 'manage_routine', 'manage_trigger', 'spawn_agent', 'helpers', 'memory_file', 'search_chats', 'propose_skill', 'run_tool_script', 'time_now', 'think', 'set_focus']) names.add(name);
     if (this.store.getSettings().imageGen.mode !== 'off') names.add('generate_image');
     if (stage === 'plan' || (stablePrefix && !helper && !subset)) {
       for (const name of ['web_search', 'web_fetch', 'read_file', 'list_dir', 'grep', 'glob', 'plan', 'recall', 'consult_agent', 'enter_plan_mode', 'exit_plan_mode']) names.add(name);
@@ -4224,7 +4228,7 @@ function turnRoots(store: Store, run: RunRow, dataDir = '') {
 }
 
 /** Tools a script may not call: no nesting, no helpers or scheduling, nothing that pauses for the user. */
-const SCRIPT_DENIED = new Set(['run_tool_script', 'spawn_agent', 'helpers', 'manage_timer', 'manage_trigger', 'request_secret', 'request_folder', 'propose_skill', 'handoff_cli', 'create_tool']);
+const SCRIPT_DENIED = new Set(['run_tool_script', 'spawn_agent', 'helpers', 'manage_timer', 'manage_routine', 'manage_trigger', 'request_secret', 'request_folder', 'propose_skill', 'handoff_cli', 'create_tool']);
 const SCRIPT_MAX_STEPS = 10;
 /** How long a chat waits in the big-model queue (or for the other llama-server model) before failing clearly. */
 /** How long a run waits for the other llama-server model's chat (one step on the uncensored model is a few minutes). */
@@ -4474,7 +4478,7 @@ export function detectToolCycle(
 }
 
 export const CONTRACT_ALWAYS = new Set([
-  'request_secret', 'kb_search', 'load_skill', 'manage_timer', 'manage_trigger',
+  'request_secret', 'kb_search', 'load_skill', 'manage_timer', 'manage_routine', 'manage_trigger',
   'time_now', 'tasks', 'plan', 'enter_plan_mode', 'exit_plan_mode', 'set_focus', 'think', 'memory_file', 'remember', 'recall', 'search_chats', 'sqlite_query', 'web_search', 'web_fetch',
   'spawn_agent', 'helpers', 'propose_skill', 'create_tool', 'read_output', 'run_skill_script', 'run_tool_script',
   'find_context', 'share_file', 'make_slides', 'read_slides', 'slide_draft', 'fetch_image', 'browse', 'vpn', 'create_project', 'vercel', 'turbo_inspect', 'read_image_text', 'understand_image', 'generate_image', 'repo_sync',
